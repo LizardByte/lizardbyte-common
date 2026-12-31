@@ -254,6 +254,35 @@ fn backup_path(path: &Path, index: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn path_type(path: &Path) -> io::Result<Option<fs::FileType>> {
+    match path.symlink_metadata() {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn regular_file_exists(path: &Path) -> io::Result<bool> {
+    match path_type(path)? {
+        Some(kind) if kind.is_file() => Ok(true),
+        None => Ok(false),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular log rotation file",
+        )),
+    }
+}
+
+fn move_to_empty_slot(source: &Path, destination: &Path) -> io::Result<()> {
+    if path_type(destination)?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "log rotation destination is occupied",
+        ));
+    }
+    fs::rename(source, destination)
+}
+
 /// Small writer adapter for common rotation naming and boundary semantics.
 /// `spdlog-rs`'s built-in rotator uses different names and counts the active file.
 /// Use through `rolling_file_sink`, which serializes access with a native WriteSink.
@@ -273,11 +302,8 @@ impl RollingWriter {
                 "positive limits and at most 200000 backups are required",
             ));
         }
-        let path = path.into();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
+        let path = std::path::absolute(path.into())?;
+        if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut writer = Self {
@@ -291,6 +317,7 @@ impl RollingWriter {
     }
 
     fn reopen(&mut self) -> io::Result<()> {
+        self.finish_rotation()?;
         self.file = Some(
             OpenOptions::new()
                 .create(true)
@@ -301,22 +328,61 @@ impl RollingWriter {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        self.file.take(); // Windows requires the active handle to close before rename.
-        for index in (1..=self.backups).rev() {
-            let previous = if index == 1 {
-                self.path.clone()
-            } else {
-                backup_path(&self.path, index - 1)
-            };
-            if previous.exists() {
-                let destination = backup_path(&self.path, index);
-                if destination.exists() {
-                    fs::remove_file(&destination)?;
-                }
-                fs::rename(previous, destination)?;
-            }
+        regular_file_exists(&self.path)?;
+        for index in 1..=self.backups {
+            regular_file_exists(&backup_path(&self.path, index))?;
         }
+        self.file.take(); // Windows requires the active handle to close before rename.
+        let stage = self.rotation_path();
+        fs::create_dir(&stage)?;
+        fs::rename(&self.path, stage.join("0"))?;
         self.reopen()
+    }
+
+    fn rotation_path(&self) -> PathBuf {
+        let mut stage = self.path.as_os_str().to_owned();
+        stage.push(".rotation");
+        stage.into()
+    }
+
+    fn finish_rotation(&self) -> io::Result<()> {
+        let stage = self.rotation_path();
+        let Some(kind) = path_type(&stage)? else {
+            return Ok(());
+        };
+        if !kind.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a log rotation directory",
+            ));
+        }
+
+        let active = stage.join("0");
+        let ready = stage.join("ready");
+        if regular_file_exists(&active)? {
+            for index in 1..=self.backups {
+                let backup = backup_path(&self.path, index);
+                if regular_file_exists(&backup)? {
+                    move_to_empty_slot(&backup, &stage.join(index.to_string()))?;
+                }
+            }
+            // Once ready exists, the numbered slots are outputs, never inputs.
+            move_to_empty_slot(&active, &ready)?;
+        }
+        if regular_file_exists(&ready)? {
+            for index in 1..self.backups {
+                let previous = stage.join(index.to_string());
+                if regular_file_exists(&previous)? {
+                    move_to_empty_slot(&previous, &backup_path(&self.path, index + 1))?;
+                }
+            }
+            let expired = stage.join(self.backups.to_string());
+            if regular_file_exists(&expired)? {
+                fs::remove_file(expired)?;
+            }
+            move_to_empty_slot(&ready, &backup_path(&self.path, 1))?;
+        }
+        fs::remove_dir(stage)
     }
 }
 

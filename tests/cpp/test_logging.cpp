@@ -12,6 +12,10 @@
 #include <sstream>
 #include <thread>
 
+#ifdef _WIN32
+  #include <spdlog/details/windows_include.h>
+#endif
+
 // lib includes
 #include <spdlog/async.h>
 #include <spdlog/details/os.h>
@@ -57,6 +61,40 @@ namespace {
       std::filesystem::remove_all(directory);
     }
   };
+
+  class WorkingDirectory {
+  public:
+    WorkingDirectory():
+        path_(std::filesystem::current_path()) {}
+
+    ~WorkingDirectory() {
+      std::filesystem::current_path(path_);
+    }
+
+  private:
+    std::filesystem::path path_;
+  };
+
+#ifdef _WIN32
+  class LogReader {
+  public:
+    explicit LogReader(const std::filesystem::path &path):
+        handle_(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+
+    ~LogReader() {
+      if (is_open()) {
+        CloseHandle(handle_);
+      }
+    }
+
+    [[nodiscard]] bool is_open() const {
+      return handle_ != INVALID_HANDLE_VALUE;
+    }
+
+  private:
+    HANDLE handle_;
+  };
+#endif
 }  // namespace
 
 TEST(LoggingFormat, MatchesSharedGoldenBytes) {
@@ -123,27 +161,150 @@ TEST_F(LoggingTest, OversizedRecordIsNotSplitOrRotatedFromEmptyFile) {
 }
 
 TEST_F(LoggingTest, BlockedRotationPreservesActiveFileAndRetries) {
-  const auto path = directory / std::filesystem::u8path(u8"\u65e5\u672c\u8a9e") / "app.log";
-  const auto backup = path.parent_path() / "app.1.log";
-  auto logger = logging::make_logger("test", {logging::rolling_file_sink(path, 1, 1)});
+  for (const auto count : {1U, 5U}) {
+    const auto parent = directory / std::filesystem::u8path(u8"\u65e5\u672c\u8a9e") / std::to_string(count);
+    const auto path = parent / "app.log";
+    const auto backup = parent / "app.1.log";
+    auto logger = logging::make_logger("test", {logging::rolling_file_sink(path, 1, count)});
+    int errors = 0;
+    logger->set_error_handler([&](const auto &) {
+      ++errors;
+    });
+    logger->info(u8"\u6700\u521d");
+    const auto first = read_file(path);
+    ASSERT_NE(first.find(u8"\u6700\u521d"), std::string::npos);
+    ASSERT_TRUE(std::filesystem::create_directory(backup));
+    std::ofstream(backup / "keep") << "occupied";
+    logger->info("blocked");
+    EXPECT_EQ(errors, 1);
+    EXPECT_EQ(read_file(path), first);
+    EXPECT_EQ(read_file(backup / "keep"), "occupied");
+    EXPECT_FALSE(std::filesystem::exists(parent / "app.2.log"));
+    ASSERT_TRUE(std::filesystem::remove(backup / "keep"));
+    ASSERT_TRUE(std::filesystem::remove(backup));
+    logger->info(u8"\u56de\u5fa9");
+    EXPECT_EQ(read_file(backup), first);
+    EXPECT_NE(read_file(path).find(u8"\u56de\u5fa9"), std::string::npos);
+  }
+}
+
+TEST_F(LoggingTest, RotationStaysInTheOpeningDirectory) {
+  const WorkingDirectory restore;
+  const auto other = directory / "other";
+  std::filesystem::create_directory(other);
+  std::ofstream(other / "app.log") << "unrelated";
+  std::filesystem::current_path(directory);
+  auto logger = logging::make_logger("test", {logging::rolling_file_sink("app.log", 1)});
+  logger->info("first");
+  std::filesystem::current_path(other);
+  logger->info("second");
+  EXPECT_NE(read_file(directory / "app.1.log").find("first"), std::string::npos);
+  EXPECT_NE(read_file(directory / "app.log").find("second"), std::string::npos);
+  EXPECT_EQ(read_file(other / "app.log"), "unrelated");
+  EXPECT_FALSE(std::filesystem::exists(other / "app.1.log"));
+}
+
+TEST_F(LoggingTest, ResumesAnInterruptedRotationWithoutRestagingPublishedBackups) {
+  const auto path = directory / "app.log";
+  const auto stage = directory / "app.log.rotation";
+  ASSERT_TRUE(std::filesystem::create_directory(stage));
+  std::ofstream(stage / "ready") << "active";
+  std::ofstream(stage / "2") << "older";
+  std::ofstream(directory / "app.2.log") << "newer";
+  auto logger = logging::make_logger("test", {logging::rolling_file_sink(path)});
+  logger->info("resumed");
+  EXPECT_EQ(read_file(directory / "app.1.log"), "active");
+  EXPECT_EQ(read_file(directory / "app.2.log"), "newer");
+  EXPECT_EQ(read_file(directory / "app.3.log"), "older");
+  EXPECT_NE(read_file(path).find("resumed"), std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(stage));
+}
+
+TEST_F(LoggingTest, RejectsOccupiedStagingPathsWithoutMovingHistory) {
+  const auto path = directory / "app.log";
+  const auto stage = directory / "app.log.rotation";
+  auto logger = logging::make_logger("test", {logging::rolling_file_sink(path, 1)});
   int errors = 0;
   logger->set_error_handler([&](const auto &) {
     ++errors;
   });
-  logger->info(u8"\u6700\u521d");
+  logger->info("first");
   const auto first = read_file(path);
-  ASSERT_NE(first.find(u8"\u6700\u521d"), std::string::npos);
-  ASSERT_TRUE(std::filesystem::create_directory(backup));
-  std::ofstream(backup / "keep") << "occupied";
+  std::ofstream(stage) << "unrelated file";
+  EXPECT_THROW((void) logging::rolling_file_sink(path), std::runtime_error);
+  EXPECT_EQ(read_file(stage), "unrelated file");
+  std::filesystem::remove(stage);
+  std::filesystem::create_directory(stage);
+  std::ofstream(stage / "unrelated") << "keep";
   logger->info("blocked");
   EXPECT_EQ(errors, 1);
   EXPECT_EQ(read_file(path), first);
-  ASSERT_TRUE(std::filesystem::remove(backup / "keep"));
-  ASSERT_TRUE(std::filesystem::remove(backup));
-  logger->info(u8"\u56de\u5fa9");
-  EXPECT_EQ(read_file(backup), first);
-  EXPECT_NE(read_file(path).find(u8"\u56de\u5fa9"), std::string::npos);
+  EXPECT_EQ(read_file(stage / "unrelated"), "keep");
+  EXPECT_FALSE(std::filesystem::exists(directory / "app.1.log"));
+  std::filesystem::remove(stage / "unrelated");
+  std::filesystem::remove(stage);
+  logger->info("recovered");
+  EXPECT_EQ(errors, 1);
+  EXPECT_EQ(read_file(directory / "app.1.log"), first);
 }
+
+TEST_F(LoggingTest, PreservesAnExistingStagedBackupOnConflict) {
+  const auto stage = directory / "app.log.rotation";
+  std::filesystem::create_directory(stage);
+  std::ofstream(stage / "0") << "active";
+  std::ofstream(stage / "1") << "staged";
+  const auto backup = directory / "app.1.log";
+  std::ofstream(backup) << "conflict";
+  EXPECT_THROW((void) logging::rolling_file_sink(directory / "app.log"), std::runtime_error);
+  EXPECT_EQ(read_file(stage / "1"), "staged");
+  EXPECT_EQ(read_file(backup), "conflict");
+}
+
+#ifdef _WIN32
+TEST_F(LoggingTest, LockedActiveLogDoesNotAgeBackupsAndLockedBackupCanBeRetried) {
+  const auto path = directory / "app.log";
+  const auto backup = [&](int index) {
+    return directory / ("app." + std::to_string(index) + ".log");
+  };
+  for (int index = 1; index <= 5; ++index) {
+    std::ofstream(backup(index)) << index;
+  }
+  auto logger = logging::make_logger("test", {logging::rolling_file_sink(path, 1)});
+  int errors = 0;
+  logger->set_error_handler([&](const auto &) {
+    ++errors;
+  });
+  logger->info("first");
+  const auto first = read_file(path);
+  {
+    const LogReader reader(path);
+    ASSERT_TRUE(reader.is_open());
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      logger->info("blocked");
+    }
+    EXPECT_EQ(errors, 5);
+    EXPECT_EQ(read_file(path), first);
+    for (int index = 1; index <= 5; ++index) {
+      EXPECT_EQ(read_file(backup(index)), std::to_string(index));
+    }
+  }
+  {
+    const LogReader reader(backup(3));
+    ASSERT_TRUE(reader.is_open());
+    logger->info("blocked backup");
+    logger->info("still blocked");
+    EXPECT_EQ(errors, 7);
+  }
+  logger->info("recovered");
+  EXPECT_EQ(errors, 7);
+  EXPECT_EQ(read_file(backup(1)), first);
+  for (int index = 2; index <= 5; ++index) {
+    EXPECT_EQ(read_file(backup(index)), std::to_string(index - 1));
+  }
+  EXPECT_NE(read_file(path).find("recovered"), std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(directory / "app.log.rotation"));
+}
+#endif
 
 TEST(LoggingIntegration, MultipleNamedLoggersShareIndependentlyFilteredSinks) {
   std::ostringstream stream;

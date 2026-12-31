@@ -363,20 +363,151 @@ fn invalid_paths_and_blocked_parent_directories_return_errors() {
 #[test]
 fn failed_rotation_preserves_records_and_recovers_after_the_obstruction_is_removed() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("recovery.log");
-    let backup = directory.path().join("recovery.1.log");
-    let mut writer = RollingWriter::new(&path, 3, 1).unwrap();
-    writer.write_all(b"one").unwrap();
-    std::fs::create_dir(&backup).unwrap();
+    for count in [1, logging::BACKUP_COUNT] {
+        let parent = directory.path().join(count.to_string());
+        let path = parent.join("recovery.log");
+        let backup = parent.join("recovery.1.log");
+        let mut writer = RollingWriter::new(&path, 3, count).unwrap();
+        writer.write_all(b"one").unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("keep"), b"occupied").unwrap();
 
-    assert!(writer.write_all(b"two").is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), b"one");
-    // A failed rotation has already closed the handle, so flushing is a safe no-op.
-    writer.flush().unwrap();
-    std::fs::remove_dir(&backup).unwrap();
+        assert!(writer.write_all(b"two").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_eq!(std::fs::read(backup.join("keep")).unwrap(), b"occupied");
+        assert!(!parent.join("recovery.2.log").exists());
+        std::fs::remove_file(backup.join("keep")).unwrap();
+        std::fs::remove_dir(&backup).unwrap();
 
-    writer.write_all(b"two").unwrap();
+        writer.write_all(b"two").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), b"one");
+        assert_eq!(std::fs::read(path).unwrap(), b"two");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_active_and_backup_files_preserve_history_across_retries() {
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    let backups: Vec<_> = (1..=5)
+        .map(|index| directory.path().join(format!("app.{index}.log")))
+        .collect();
+    for (index, backup) in backups.iter().enumerate() {
+        fs::write(backup, index.to_string()).unwrap();
+    }
+    let mut writer = RollingWriter::new(&path, 1, logging::BACKUP_COUNT).unwrap();
+    writer.write_all(b"first").unwrap();
+    let reader = |path: &std::path::Path| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(path)
+            .unwrap()
+    };
+    {
+        let _reader = reader(&path);
+        for _ in &backups {
+            assert!(writer.write_all(b"blocked").is_err());
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        for (index, backup) in backups.iter().enumerate() {
+            assert_eq!(fs::read_to_string(backup).unwrap(), index.to_string());
+        }
+    }
+    {
+        let _reader = reader(&backups[2]);
+        assert!(writer.write_all(b"blocked backup").is_err());
+        writer.flush().unwrap();
+        assert!(writer.write_all(b"still blocked").is_err());
+    }
+    writer.write_all(b"recovered").unwrap();
+    assert_eq!(fs::read(&backups[0]).unwrap(), b"first");
+    for (index, backup) in backups.iter().skip(1).enumerate() {
+        assert_eq!(fs::read_to_string(backup).unwrap(), index.to_string());
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"recovered");
+    assert!(!directory.path().join("app.log.rotation").exists());
+}
+
+#[test]
+fn opens_and_finishes_both_interrupted_rotation_phases() {
+    use std::fs;
+
+    for publishing in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let stage = directory.path().join("app.log.rotation");
+        fs::create_dir(&stage).unwrap();
+        let second = directory.path().join("app.2.log");
+        if publishing {
+            fs::write(stage.join("ready"), b"active").unwrap();
+            fs::write(&second, b"newer").unwrap();
+            fs::write(stage.join("2"), b"older").unwrap();
+        } else {
+            fs::write(stage.join("0"), b"active").unwrap();
+            fs::write(stage.join("1"), b"newer").unwrap();
+            fs::write(&second, b"older").unwrap();
+        }
+        drop(RollingWriter::new(path, 20, 3).unwrap());
+        assert_eq!(
+            fs::read(directory.path().join("app.1.log")).unwrap(),
+            b"active"
+        );
+        assert_eq!(fs::read(&second).unwrap(), b"newer");
+        assert_eq!(
+            fs::read(directory.path().join("app.3.log")).unwrap(),
+            b"older"
+        );
+        assert!(!stage.exists());
+    }
+}
+
+#[test]
+fn rejects_conflicts_in_rotation_staging_without_overwriting_files() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    let stage = directory.path().join("app.log.rotation");
+    fs::write(&stage, b"unrelated").unwrap();
+    assert!(RollingWriter::new(&path, 1, 1).is_err());
+    assert_eq!(fs::read(&stage).unwrap(), b"unrelated");
+    fs::remove_file(&stage).unwrap();
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("0"), b"active").unwrap();
+    fs::write(stage.join("1"), b"already staged").unwrap();
+    let backup = directory.path().join("app.1.log");
+    fs::write(&backup, b"unexpected").unwrap();
+    assert!(RollingWriter::new(&path, 1, 1).is_err());
+    assert_eq!(fs::read(stage.join("1")).unwrap(), b"already staged");
+    assert_eq!(fs::read(backup).unwrap(), b"unexpected");
+}
+
+#[test]
+fn an_open_writer_keeps_history_when_its_staging_directory_is_occupied() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    let stage = directory.path().join("app.log.rotation");
+    let mut writer = RollingWriter::new(&path, 1, logging::BACKUP_COUNT).unwrap();
+    writer.write_all(b"first").unwrap();
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("unrelated"), b"keep").unwrap();
+    assert!(writer.write_all(b"blocked").is_err());
     writer.flush().unwrap();
-    assert_eq!(std::fs::read(backup).unwrap(), b"one");
-    assert_eq!(std::fs::read(path).unwrap(), b"two");
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert_eq!(fs::read(stage.join("unrelated")).unwrap(), b"keep");
+    let backup = directory.path().join("app.1.log");
+    assert!(!backup.exists());
+    fs::remove_file(stage.join("unrelated")).unwrap();
+    fs::remove_dir(stage).unwrap();
+    writer.write_all(b"recovered").unwrap();
+    assert_eq!(fs::read(backup).unwrap(), b"first");
+    assert_eq!(fs::read(path).unwrap(), b"recovered");
 }

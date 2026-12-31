@@ -74,7 +74,8 @@ namespace lizardbyte::common::logging {
   /// Size rotation: append at startup, app.log -> app.1.log, newest backup first.
   /// One shared sink must own each path; defaults are 10 MiB and five backups.
   /// Both limits must be positive, with at most 200000 backups.
-  /// @param path Active log filename. Missing parent directories are created.
+  /// Rotation reserves a sibling directory by appending .rotation to the filename.
+  /// @param path Active log filename, bound to the working directory at construction.
   /// @param max_bytes Size limit measured in formatted UTF-8 bytes.
   /// @param backup_count Number of retained backups, excluding the active file.
   /// @return A thread-safe spdlog sink that opens native filesystem paths in append mode.

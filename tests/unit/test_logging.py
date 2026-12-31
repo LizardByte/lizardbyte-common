@@ -126,20 +126,25 @@ def test_oversized_record_is_preserved_and_no_empty_backup(tmp_path):
     assert b'complete record' in path.with_name('large.1.log').read_bytes()
 
 
-def test_blocked_rotation_preserves_active_file_and_retries(tmp_path, monkeypatch):
+@pytest.mark.parametrize('backup_count', [1, common.BACKUP_COUNT])
+def test_blocked_rotation_preserves_active_file_and_retries(tmp_path, monkeypatch, backup_count):
     path = tmp_path / 'app.log'
     backup = tmp_path / 'app.1.log'
-    handler = common.RollingFileHandler(path, max_bytes=1, backup_count=1)
+    handler = common.RollingFileHandler(path, max_bytes=1, backup_count=backup_count)
     errors = []
     monkeypatch.setattr(handler, 'handleError', errors.append)
     try:
         handler.handle(record(message='first'))
         first = path.read_bytes()
         backup.mkdir()
+        (backup / 'keep').write_bytes(b'occupied')
         blocked = record(message='blocked')
         handler.handle(blocked)
         assert errors == [blocked]
         assert path.read_bytes() == first
+        assert (backup / 'keep').read_bytes() == b'occupied'
+        assert not path.with_name('app.2.log').exists()
+        (backup / 'keep').unlink()
         backup.rmdir()
         handler.handle(record(message='recovered'))
         assert errors == [blocked]
@@ -147,6 +152,115 @@ def test_blocked_rotation_preserves_active_file_and_retries(tmp_path, monkeypatc
         handler.close()
     assert backup.read_bytes() == first
     assert b'recovered' in path.read_bytes()
+
+
+def test_locked_active_and_backup_files_preserve_history_across_retries(tmp_path, monkeypatch):
+    path = tmp_path / 'app.log'
+    backups = [tmp_path / f'app.{index}.log' for index in range(1, common.BACKUP_COUNT + 1)]
+    history = [f'backup {index}'.encode() for index in range(len(backups))]
+    for backup, data in zip(backups, history, strict=True):
+        backup.write_bytes(data)
+    handler = common.RollingFileHandler(path, max_bytes=1)
+    errors = []
+    monkeypatch.setattr(handler, 'handleError', errors.append)
+    blocked = record(message='blocked')
+    locked = path
+    rename = Path.rename
+
+    def without_delete_sharing(source, destination):
+        if source == locked:
+            raise PermissionError('reader has the log open')
+        return rename(source, destination)
+
+    if sys.platform != 'win32':
+        monkeypatch.setattr(Path, 'rename', without_delete_sharing)
+    try:
+        handler.handle(record(message='first'))
+        first = path.read_bytes()
+        with path.open('rb'):
+            for _ in backups:
+                handler.handle(blocked)
+        assert errors == [blocked] * len(backups)
+        assert path.read_bytes() == first
+        assert [backup.read_bytes() for backup in backups] == history
+        locked = backups[2]
+        with locked.open('rb'):
+            handler.handle(blocked)
+            handler.handle(blocked)
+        locked = None
+        handler.handle(record(message='recovered'))
+        assert errors == [blocked] * (len(backups) + 2)
+        assert [backup.read_bytes() for backup in backups] == [first, *history[:-1]]
+        assert b'recovered' in path.read_bytes()
+        assert not path.with_name('app.log.rotation').exists()
+    finally:
+        handler.close()
+
+
+def test_existing_rotation_directory_cannot_be_reused_by_an_open_handler(tmp_path, monkeypatch):
+    path = tmp_path / 'app.log'
+    stage = tmp_path / 'app.log.rotation'
+    handler = common.RollingFileHandler(path, max_bytes=1)
+    errors = []
+    monkeypatch.setattr(handler, 'handleError', errors.append)
+    try:
+        handler.handle(record(message='first'))
+        stage.mkdir()
+        (stage / 'unrelated').write_bytes(b'keep')
+        blocked = record(message='blocked')
+        handler.handle(blocked)
+        assert errors == [blocked]
+        assert b'first' in path.read_bytes()
+        assert (stage / 'unrelated').read_bytes() == b'keep'
+        assert not path.with_name('app.1.log').exists()
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize('interruption', ['staging', 'publishing', 'cleanup'])
+def test_resumes_interrupted_rotation_on_open(tmp_path, interruption):
+    path = tmp_path / 'app.log'
+    stage = tmp_path / 'app.log.rotation'
+    stage.mkdir()
+    backups = [tmp_path / f'app.{index}.log' for index in range(1, 4)]
+    if interruption != 'cleanup':
+        (stage / '3').write_bytes(b'expired')
+    if interruption == 'staging':
+        (stage / '0').write_bytes(b'active')
+        (stage / '1').write_bytes(b'newer')
+        backups[1].write_bytes(b'older')
+    elif interruption == 'publishing':
+        (stage / 'ready').write_bytes(b'active')
+        backups[1].write_bytes(b'newer')
+        (stage / '2').write_bytes(b'older')
+    else:
+        for backup, data in zip(backups, (b'active', b'newer', b'older'), strict=True):
+            backup.write_bytes(data)
+    handler = common.RollingFileHandler(path, backup_count=3)
+    handler.close()
+    assert [backup.read_bytes() for backup in backups] == [b'active', b'newer', b'older']
+    assert not stage.exists()
+
+
+@pytest.mark.parametrize('obstruction', ['stage', 'occupied'])
+def test_rotation_leaves_unrecognized_files_intact(tmp_path, obstruction):
+    path = tmp_path / 'app.log'
+    stage = tmp_path / 'app.log.rotation'
+    if obstruction == 'stage':
+        stage.write_bytes(b'unrelated')
+        with pytest.raises(OSError, match='Expected a log rotation directory'):
+            common.RollingFileHandler(path)
+        assert stage.read_bytes() == b'unrelated'
+    else:
+        stage.mkdir()
+        (stage / '0').write_bytes(b'active')
+        (stage / '1').write_bytes(b'already staged')
+        backup = tmp_path / 'app.1.log'
+        backup.write_bytes(b'unexpected')
+        with pytest.raises(FileExistsError, match='destination is occupied'):
+            common.RollingFileHandler(path)
+        assert (stage / '1').read_bytes() == b'already staged'
+        assert backup.read_bytes() == b'unexpected'
 
 
 @pytest.mark.parametrize(('max_bytes', 'backups'), [(0, 1), (1, 0), (1, 200001)])

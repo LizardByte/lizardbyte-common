@@ -9,6 +9,7 @@ from datetime import datetime, UTC
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+import stat
 import sys
 
 TRACE = 5
@@ -39,6 +40,26 @@ def source_path(file: str, project_root: str) -> str:
 
 def _escape(text: str, field: bool = False) -> str:
     return ''.join(f'\\x{ord(c):02x}' if ord(c) < 32 or ord(c) == 127 or (field and c in '[]') else c for c in text)
+
+
+def _path_mode(path: Path) -> int:
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def _regular_file_exists(path: Path) -> bool:
+    mode = _path_mode(path)
+    if mode and not stat.S_ISREG(mode):
+        raise OSError(f'Expected a regular log rotation file: {path}')
+    return bool(mode)
+
+
+def _move_to_empty_slot(source: Path, destination: Path):
+    if _path_mode(destination):
+        raise FileExistsError(f'Log rotation destination is occupied: {destination}')
+    source.rename(destination)
 
 
 class Formatter(logging.Formatter):
@@ -109,7 +130,7 @@ def console_handler(project_root: str = '', *, level: int = logging.INFO, stream
 
 
 class RollingFileHandler(RotatingFileHandler):
-    """Native rotation with UTF-8 byte accounting and spdlog-compatible names.
+    """Recoverable rotation with UTF-8 byte accounting and spdlog-compatible names.
 
     app.log becomes app.1.log through app.5.log. One handler/listener must own a
     path; share that handler between named loggers. Complete oversized records
@@ -120,12 +141,13 @@ class RollingFileHandler(RotatingFileHandler):
                  max_bytes: int = MAX_BYTES, backup_count: int = BACKUP_COUNT, secrets=()):
         if max_bytes <= 0 or not 1 <= backup_count <= 200000:
             raise ValueError('Positive logging limits and at most 200000 backups are required')
-        path = Path(filename)
+        path = Path(filename).absolute()
         path.parent.mkdir(parents=True, exist_ok=True)
-        super().__init__(path, maxBytes=max_bytes, backupCount=backup_count, encoding='utf-8')
+        super().__init__(path, maxBytes=max_bytes, backupCount=backup_count, encoding='utf-8', delay=True)
         self.setLevel(level)
         self.setFormatter(Formatter(project_root, secrets=secrets))
         self.namer = self._backup_name
+        self.stream = self._open()
 
     @staticmethod
     def _backup_name(default_name: str) -> str:
@@ -134,8 +156,55 @@ class RollingFileHandler(RotatingFileHandler):
         return str(path.with_name(f'{path.stem}.{index}{path.suffix}'))
 
     def _open(self):
+        self._finish_rotation()
         # Native FileHandler otherwise translates LF to CRLF on Windows.
         return open(self.baseFilename, self.mode, encoding=self.encoding, errors=self.errors, newline='\n')
+
+    def _backup_path(self, index: int) -> Path:
+        return Path(self.rotation_filename(f'{self.baseFilename}.{index}'))
+
+    def _rotation_path(self) -> Path:
+        return Path(f'{self.baseFilename}.rotation')
+
+    def doRollover(self):
+        """Stage the active file before moving any numbered backups."""
+        _regular_file_exists(Path(self.baseFilename))
+        for index in range(1, self.backupCount + 1):
+            _regular_file_exists(self._backup_path(index))
+        self.stream.close()
+        self.stream = None
+        stage = self._rotation_path()
+        stage.mkdir()
+        Path(self.baseFilename).rename(stage / '0')
+        self.stream = self._open()
+
+    def _finish_rotation(self):
+        stage = self._rotation_path()
+        mode = _path_mode(stage)
+        if not mode:
+            return
+        if not stat.S_ISDIR(mode):
+            raise OSError(f'Expected a log rotation directory: {stage}')
+
+        active = stage / '0'
+        ready = stage / 'ready'
+        if _regular_file_exists(active):
+            for index in range(1, self.backupCount + 1):
+                backup = self._backup_path(index)
+                if _regular_file_exists(backup):
+                    _move_to_empty_slot(backup, stage / str(index))
+            # Once ready exists, the numbered slots are outputs, never inputs.
+            _move_to_empty_slot(active, ready)
+        if _regular_file_exists(ready):
+            for index in range(1, self.backupCount):
+                previous = stage / str(index)
+                if _regular_file_exists(previous):
+                    _move_to_empty_slot(previous, self._backup_path(index + 1))
+            expired = stage / str(self.backupCount)
+            if _regular_file_exists(expired):
+                expired.unlink()
+            _move_to_empty_slot(ready, self._backup_path(1))
+        stage.rmdir()
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
         """Rotate before an incoming record would exceed the byte limit."""

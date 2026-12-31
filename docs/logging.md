@@ -74,8 +74,16 @@ Writes flush before returning in the configured synchronous loggers; this is not
 
 C++ uses a spdlog sink that opens native filesystem paths and preserves the active file if rotation fails.
 Python extends the standard rotating handler to align byte accounting, filename placement, and Windows newlines.
-Rust uses a `Write` adapter to match the backup names and count. On a failed rename, the sink reports the error,
-leaves the active file intact, and retries rotation when the next record arrives.
+Rust uses a `Write` adapter to match the backup names and count. Relative paths are bound to the working
+directory when the file sink opens. Rotation rejects directories, symlinks, and other non-regular files in
+numbered backup slots before moving any files.
+
+Rotation uses a sibling directory named `application.log.rotation` to stage the closed active file and its
+backups. If a reader blocks the first rename, the active file and every numbered backup stay in place. If a
+later step fails, the sink reports the error and resumes the pending rotation on the next write or reopen.
+Keep the staging directory and the original backup count until the rotation finishes. The staging directory is
+removed on completion. A write that triggers a failed rotation is reported through the backend error handler
+and can be dropped.
 
 **One sink or handler owns a given file path.** Share it between named loggers in a process. For multiprocessing,
 send worker records through a queue to one writer/listener, as Themerr already does. Independent processes,

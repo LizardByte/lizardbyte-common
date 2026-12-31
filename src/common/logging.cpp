@@ -25,17 +25,34 @@
 
 namespace lizardbyte::common::logging {
   namespace {
+    namespace fs = std::filesystem;
     constexpr std::array<std::string_view, 7> names {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "CRITICAL", "OFF"};
+
+    bool regular_file_exists(const fs::path &path) {
+      const auto status = fs::symlink_status(path);
+      if (!fs::exists(status)) {
+        return false;
+      }
+      if (!fs::is_regular_file(status)) {
+        throw std::runtime_error("Expected a regular log rotation file");
+      }
+      return true;
+    }
+
+    void move_to_empty_slot(const fs::path &source, const fs::path &destination) {
+      if (fs::exists(fs::symlink_status(destination))) {
+        throw std::runtime_error("Log rotation destination is occupied");
+      }
+      fs::rename(source, destination);
+    }
 
     class RollingFileSink final: public spdlog::sinks::base_sink<std::mutex> {
     public:
-      RollingFileSink(std::filesystem::path path, std::size_t max_bytes, std::size_t backup_count):
-          path_(std::move(path)),
+      RollingFileSink(const fs::path &path, std::size_t max_bytes, std::size_t backup_count):
+          path_(fs::absolute(path)),
           max_bytes_(max_bytes),
           backup_count_(backup_count) {
-        if (path_.has_parent_path()) {
-          std::filesystem::create_directories(path_.parent_path());
-        }
+        fs::create_directories(path_.parent_path());
         stream_.exceptions(std::ios::badbit | std::ios::failbit);
         open();
       }
@@ -62,11 +79,12 @@ namespace lizardbyte::common::logging {
 
     private:
       void open() {
+        finish_rotation();
         stream_.open(path_, std::ios::binary | std::ios::app);
-        current_size_ = std::filesystem::file_size(path_);
+        current_size_ = fs::file_size(path_);
       }
 
-      [[nodiscard]] std::filesystem::path backup_path(std::size_t index) const {
+      [[nodiscard]] fs::path backup_path(std::size_t index) const {
         auto filename = path_.stem();
         filename += "." + std::to_string(index);
         filename += path_.extension();
@@ -74,20 +92,64 @@ namespace lizardbyte::common::logging {
       }
 
       void rotate() {
-        stream_.close();
-        for (auto index = backup_count_; index > 1; --index) {
-          const auto previous = backup_path(index - 1);
-          if (std::filesystem::exists(previous)) {
-            std::filesystem::rename(previous, backup_path(index));
-          }
+        regular_file_exists(path_);
+        for (std::size_t index = 1; index <= backup_count_; ++index) {
+          regular_file_exists(backup_path(index));
         }
-        // If a rename fails, leave the active path intact. The next record opens
-        // it in append mode and retries rotation using its actual size.
-        std::filesystem::rename(path_, backup_path(1));
+        stream_.close();
+        auto stage = rotation_path();
+        if (!fs::create_directory(stage)) {
+          throw std::runtime_error("Could not reserve log rotation directory");
+        }
+        fs::rename(path_, stage / "0");
         open();
       }
 
-      std::filesystem::path path_;
+      [[nodiscard]] fs::path rotation_path() const {
+        auto stage = path_;
+        stage += ".rotation";
+        return stage;
+      }
+
+      void finish_rotation() const {
+        const auto stage = rotation_path();
+        const auto status = fs::symlink_status(stage);
+        if (!fs::exists(status)) {
+          return;
+        }
+        if (!fs::is_directory(status)) {
+          throw std::runtime_error("Expected a log rotation directory");
+        }
+
+        const auto ready = stage / "ready";
+        if (regular_file_exists(stage / "0")) {
+          for (std::size_t index = 1; index <= backup_count_; ++index) {
+            const auto backup = backup_path(index);
+            if (regular_file_exists(backup)) {
+              move_to_empty_slot(backup, stage / std::to_string(index));
+            }
+          }
+          // The active record changes names only after every backup is staged.
+          move_to_empty_slot(stage / "0", ready);
+        }
+        if (regular_file_exists(ready)) {
+          for (std::size_t index = 1; index < backup_count_; ++index) {
+            const auto previous = stage / std::to_string(index);
+            if (regular_file_exists(previous)) {
+              move_to_empty_slot(previous, backup_path(index + 1));
+            }
+          }
+          const auto expired = stage / std::to_string(backup_count_);
+          if (regular_file_exists(expired)) {
+            fs::remove(expired);
+          }
+          move_to_empty_slot(ready, backup_path(1));
+        }
+        // Removing a directory fails if anything remains in it.
+        fs::remove(stage);
+      }
+
+      fs::path path_;
       std::size_t max_bytes_;
       std::size_t backup_count_;
       std::ofstream stream_;
