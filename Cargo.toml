@@ -1,0 +1,26 @@
+[package]
+name = "lizardbyte-common"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Shared logging policy for LizardByte applications"
+license = "MIT"
+repository = "https://github.com/LizardByte/lizardbyte-common"
+readme = "README.md"
+include = ["rust/**", "tests/fixtures/logging-format.txt", "docs/logging.md", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE"]
+
+[lib]
+path = "rust/lib.rs"
+
+[workspace]
+members = ["tests/rust-consumer"]
+default-members = ["."]
+resolver = "2"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+spdlog = { package = "spdlog-rs", version = "0.5.3", features = ["log", "source-location", "multi-thread"] }
+
+[dev-dependencies]
+log = "0.4"
+tempfile = "3.23"

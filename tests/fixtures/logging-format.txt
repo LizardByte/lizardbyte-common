@@ -1,0 +1,11 @@
+1970-01-01T00:00:00.123Z [TRACE] [network] [thread=42] [src/client.cpp:42] héllo
+1970-01-01T00:00:00.123Z [DEBUG] [network] [thread=42] [src/client.cpp:42] héllo
+1970-01-01T00:00:00.123Z [INFO] [network] [thread=42] [src/client.cpp:42] héllo
+1970-01-01T00:00:00.123Z [WARN] [network] [thread=42] [src/client.cpp:42] héllo
+1970-01-01T00:00:00.123Z [ERROR] [network] [thread=42] [src/client.cpp:42] héllo
+1970-01-01T00:00:00.123Z [CRITICAL] [network] [thread=42] [src/client.cpp:42] héllo
+1970-01-01T00:00:00.123Z [INFO] [net\x5d\x0a] [thread=42] [src/client.cpp:42] ***
+1970-01-01T00:00:00.123Z [INFO] [net\x5d\x0a] [thread=42] [src/client.cpp:42] next\x09\x1b[31m
+1970-01-01T00:00:00.123Z [INFO] [app] [thread=?] metadata absent
+1970-01-01T00:00:00.123Z [ERROR] [codec] [thread=42] [external] no source
+1970-01-01T00:00:00.123Z [WARN] [codec] [thread=42] [/deps/codec.cpp:9] original source
