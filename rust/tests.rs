@@ -490,6 +490,24 @@ fn opens_and_finishes_both_interrupted_rotation_phases() {
 }
 
 #[test]
+fn cleans_up_after_an_interrupted_rotation_that_published_all_backups() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    let stage = directory.path().join("app.log.rotation");
+    let backup = directory.path().join("app.1.log");
+    fs::create_dir(&stage).unwrap();
+    fs::write(&backup, b"prior active log").unwrap();
+
+    let mut writer = RollingWriter::new(&path, 1, 1).unwrap();
+    writer.write_all(b"new active log").unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"new active log");
+    assert_eq!(fs::read(backup).unwrap(), b"prior active log");
+    assert!(!stage.exists());
+}
+
+#[test]
 fn rejects_conflicts_in_rotation_staging_without_overwriting_files() {
     use std::fs;
 
