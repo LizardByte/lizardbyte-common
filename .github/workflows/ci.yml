@@ -431,11 +431,8 @@ jobs:
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal \
-            --component clippy,rustfmt,llvm-tools-preview --no-self-update
+            --component clippy,llvm-tools-preview --no-self-update
           rustup default stable
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -447,23 +444,20 @@ jobs:
         run: cargo doc --locked --no-deps
 
       - name: Install coverage tool
-        if: runner.os == 'Linux'
         run: cargo install cargo-llvm-cov --locked
 
       - name: Rust coverage
-        if: runner.os == 'Linux'
         run: |
           mkdir -p coverage
-          cargo llvm-cov --locked --all-targets --cobertura --output-path coverage/rust-coverage.xml
+          cargo llvm-cov --locked --workspace --all-targets --cobertura --output-path coverage/rust-coverage.xml
 
       - name: Upload Rust coverage
-        if: runner.os == 'Linux'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
         with:
           disable_search: true
           fail_ci_if_error: true
           files: ./coverage/rust-coverage.xml
-          flags: Linux-rust
+          flags: ${{ runner.os }}-rust
           report_type: coverage
           token: ${{ secrets.CODECOV_TOKEN }}
 

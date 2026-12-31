@@ -211,4 +211,5 @@ Suites also cover project-root paths, Unicode size boundaries, append/restart, b
 independent filters, named loggers, redacted callbacks, native failure handling, queues, and concurrency.
 Run `pytest`, the CMake GoogleTest executable, and `cargo test --locked --workspace --all-targets`.
 The Rust workspace tests build the example as a consumer crate and compare redirected stdout with the log file.
-CI builds C++ and runs Python/Rust on Linux, macOS, and Windows; Rust also runs formatting, Clippy and rustdoc.
+CI builds C++ and runs Python and Rust on Linux, macOS, and Windows. Each Rust job runs Clippy, tests, and
+rustdoc, and uploads coverage for the Rust workspace. Shared Common Lint checks Rust formatting.
