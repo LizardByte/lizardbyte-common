@@ -19,7 +19,7 @@ resolver = "2"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
-spdlog = { package = "spdlog-rs", version = "0.5.3", features = ["log", "source-location", "multi-thread"] }
+spdlog = { package = "spdlog-rs", version = "0.6.0", features = ["log", "source-location", "multi-thread"] }
 
 [dev-dependencies]
 log = "0.4"
