@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 lizardbyte-common = { path = "../.." }
-spdlog = { package = "spdlog-rs", version = "0.5.3" }
+spdlog.workspace = true
 
 [dev-dependencies]
 tempfile = "3.23"

@@ -17,9 +17,12 @@ members = ["tests/rust-consumer"]
 default-members = ["."]
 resolver = "2"
 
+[workspace.dependencies]
+spdlog = { package = "spdlog-rs", version = "0.6.0" }
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
-spdlog = { package = "spdlog-rs", version = "0.5.3", features = ["log", "source-location", "multi-thread"] }
+spdlog = { workspace = true, features = ["log", "source-location", "multi-thread"] }
 
 [dev-dependencies]
 log = "0.4"
