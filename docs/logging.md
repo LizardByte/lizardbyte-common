@@ -157,7 +157,7 @@ This module never clears or modifies existing root logger handlers or installs g
 ```toml
 [dependencies]
 lizardbyte-common = { path = "third-party/lizardbyte-common" }
-spdlog = { package = "spdlog-rs", version = "0.5.3" }
+spdlog = { package = "spdlog-rs", version = "0.6.0" }
 ```
 
 ```rust
@@ -179,6 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Native macros capture call-site locations and require the direct `spdlog` dependency shown above.
+Use the same `spdlog-rs` version series as `lizardbyte-common` so both crates share the logger and sink types.
 `spdlog::init_log_crate_proxy()` bridges existing `log` callers. Install it once in the application,
 choose its logger and filter, and set the facade's maximum level. Call `make_logger("", ...)` to preserve
 each `log` record's original target.
