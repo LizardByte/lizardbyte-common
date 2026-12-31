@@ -1,8 +1,6 @@
 # Shared logging
 
 This is the logging contract for C++, Python, and Rust consumers of lizardbyte-common.
-It implements the reusable foundation for [roadmap issue 186](https://github.com/LizardByte/roadmap/issues/186).
-Consumer migrations happen separately; this change does not close the organization-wide issue.
 
 ## Backends and format
 
@@ -23,8 +21,7 @@ Every physical line has this format, with one space separating fields:
 Timestamps are UTC, with exactly three fractional digits. Category is the native logger name
 (or the `log` target when the Rust bridge uses an unnamed logger), defaulting to `app`.
 Severity names are `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, and `CRITICAL`.
-Sunshine's verbose maps to trace and fatal maps to critical. Python trace is level `5` (`TRACE`);
-use `logger.log(TRACE, ...)`. The Rust `log` facade has no critical level; use the native critical macro.
+In Python, use `logger.log(TRACE, ...)` with level `5`. In Rust, use the native spdlog macro for `CRITICAL`.
 The emitting thread appears after the category as `[thread=ID]` or `[thread=ID:name]` when the producer captured a
 name. Use `?` for a missing ID. IDs are backend-specific. Python records include names when enabled. Native
 spdlog records include the ID. Queue consumers use the captured metadata, so each line identifies the producer.
@@ -41,7 +38,7 @@ Separators become `/`; Windows drive paths are matched without ASCII case sensit
 Pass normalized absolute roots and compiler paths; path resolution is lexical and does not access the filesystem.
 If a packaged build moves source files, supply the original build source root to remove that prefix.
 
-Text is UTF-8 and files use LF on every OS. CRLF and bare CR in messages become line breaks;
+Text is UTF-8 and files use LF without a byte order mark on every OS. CRLF and bare CR in messages become line breaks;
 every resulting line repeats the original prefix. A trailing message newline produces an empty prefixed line.
 ASCII control bytes, including embedded ANSI escapes, become visible `\xNN` sequences.
 Brackets and controls in category, thread name, and location fields are escaped to preserve field boundaries.
@@ -86,7 +83,7 @@ removed on completion. A write that triggers a failed rotation is reported throu
 and can be dropped.
 
 **One sink or handler owns a given file path.** Share it between named loggers in a process. For multiprocessing,
-send worker records through a queue to one writer/listener, as Themerr already does. Independent processes,
+send worker records through a queue to one writer/listener. Independent processes,
 different language runtimes, or distinct sink instances must not rotate the same path concurrently.
 Do not externally truncate, rename, or delete active files; rotation ownership belongs to the selected backend.
 
@@ -181,16 +178,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Native macros capture call-site locations and require the direct `spdlog` dependency shown above.
-`spdlog::init_log_crate_proxy()` optionally bridges existing `log`
-callers (including Koko's dependencies); install it once in the application, choose its logger/filter, and set
-the facade's maximum level. Call `make_logger("", ...)` to preserve each `log` record's original target.
+`spdlog::init_log_crate_proxy()` bridges existing `log` callers. Install it once in the application,
+choose its logger and filter, and set the facade's maximum level. Call `make_logger("", ...)` to preserve
+each `log` record's original target.
 Use a one-way adapter when forwarding `tracing` events. For external callbacks, `Formatter::render` accepts
 the captured `Thread` and an explicit `Source` before writing formatted text to a transport.
 Native `AsyncPoolSink` provides bounded asynchronous delivery; configure overflow and explicitly drain/join the
 pool on shutdown. `WriteSink` accepts any `Write + Send` transport, memory buffer, or bounded queue; the shared
 formatter supplies standard redacted text. Sinks shared between loggers must use the same formatter policy.
 
-## Delivery, redaction, and migration needs
+## Delivery and redaction
 
 The standard covers presentation and storage; it does not choose a network client, application data directory,
 authentication scheme, retry schedule, event loop, webhook embed schema, or global exception policy.
@@ -205,27 +202,6 @@ changing records used by other handlers. It does **not** automatically discover 
 structured fields. A custom sink forwarding raw records must apply the same redaction policy. Queue records
 and native backtrace/raw ring buffers may retain unredacted data; restrict access and prefer formatted buffers.
 Application-specific regex redaction and filters can be layered on native facilities before dispatch.
-
-The adjacent projects were reviewed for these migration needs:
-
-| Project | Existing behavior | Reusable integration path |
-| --- | --- | --- |
-| Koko | fern/log, colored categories/source, ANSI cleanup, password/token patterns, web log reader | `log` bridge, shared formatter/rolling writer, preserve application regex policy and update the reader |
-| Sunshine-client (formerly Moonlight-XboxOG and One) | structured ring buffer, startup console, source locations, separate file and debugger thresholds | share formatting and rotation while preserving structured entries for the log viewer and platform output in the client |
-| support-bot | stdout, 10 MiB/five backups, warning-only Discord embeds, 50-message startup queue, async tasks, library thresholds | standard handlers plus bounded queue and formatted callback; Discord/event-loop/embed policy remains in bot |
-| Themerr | named channels, config/regex redaction, traceback hooks, multiprocessing queues, session log viewer, yt-dlp adapter | native named handlers/filters/listener; preserve exception, redaction and session-viewer policy in consumer |
-| Sunshine | Boost async dispatch, FFmpeg and VA-API callbacks, Android output, startup rotation, periodic statistics | forward callbacks to named loggers that share one file sink. Preserve severity mappings and shutdown behavior, and update both web log parsers |
-| libdisplaydevice | severity filtering and a consumer log callback | route the existing callback to a named logger in the host |
-| tray | Qt messages forwarded through a C callback | map callback levels in the host and keep the C API intact |
-| libvirtualdisplay | command-line diagnostics, broker and helper events, Windows driver traces | standardize user-space diagnostics while preserving CLI output contracts, Windows Event Log, ETW, and WPP |
-| libvirtualhid | optional consumer callback, disable-on-exception, bounded Windows driver trace files | consumer callback into common logger; preserve ABI, exception containment and driver-platform ownership |
-
-Keep adapters in the consuming projects. Give subsystems independent logger thresholds so video can log at
-DEBUG while FFmpeg stays at WARN. Preserve Sunshine's FFmpeg severity mapping, including codec failures at
-ERROR. Route VA-API, display, virtual HID, and Qt diagnostics through the host logger. During rollout, update
-both Sunshine web parsers to read legacy and shared formats so existing logs stay readable.
-Keep support diagnostics and severity labels in English. Emit UTF-8 with LF and no BOM in files, preserving
-Unicode names, paths, and third-party text. Convert other encodings at the adapter boundary.
 
 ## Validation
 
