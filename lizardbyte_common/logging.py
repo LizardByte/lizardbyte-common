@@ -186,15 +186,22 @@ class RollingFileHandler(RotatingFileHandler):
         if not stat.S_ISDIR(mode):
             raise OSError(f'Expected a log rotation directory: {stage}')
 
+        self._stage_backups(stage)
+        self._publish_backups(stage)
+        stage.rmdir()
+
+    def _stage_backups(self, stage: Path):
         active = stage / '0'
-        ready = stage / 'ready'
         if _regular_file_exists(active):
             for index in range(1, self.backupCount + 1):
                 backup = self._backup_path(index)
                 if _regular_file_exists(backup):
                     _move_to_empty_slot(backup, stage / str(index))
             # Once ready exists, the numbered slots are outputs, never inputs.
-            _move_to_empty_slot(active, ready)
+            _move_to_empty_slot(active, stage / 'ready')
+
+    def _publish_backups(self, stage: Path):
+        ready = stage / 'ready'
         if _regular_file_exists(ready):
             for index in range(1, self.backupCount):
                 previous = stage / str(index)
@@ -204,7 +211,6 @@ class RollingFileHandler(RotatingFileHandler):
             if _regular_file_exists(expired):
                 expired.unlink()
             _move_to_empty_slot(ready, self._backup_path(1))
-        stage.rmdir()
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
         """Rotate before an incoming record would exceed the byte limit."""
