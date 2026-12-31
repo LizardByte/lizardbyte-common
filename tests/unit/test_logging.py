@@ -263,6 +263,22 @@ def test_rotation_leaves_unrecognized_files_intact(tmp_path, obstruction):
         assert backup.read_bytes() == b'unexpected'
 
 
+def test_active_log_conflicts_with_staged_active(tmp_path):
+    path = tmp_path / 'app.log'
+    backup = tmp_path / 'app.1.log'
+    stage = tmp_path / 'app.log.rotation'
+    path.write_bytes(b'active')
+    backup.write_bytes(b'history')
+    stage.mkdir()
+    (stage / '0').write_bytes(b'conflicting active')
+
+    with pytest.raises(OSError):
+        common.RollingFileHandler(path, backup_count=1)
+    assert path.read_bytes() == b'active'
+    assert backup.read_bytes() == b'history'
+    assert (stage / '0').read_bytes() == b'conflicting active'
+
+
 @pytest.mark.parametrize(('max_bytes', 'backups'), [(0, 1), (1, 0), (1, 200001)])
 def test_invalid_limits(tmp_path, max_bytes, backups):
     with pytest.raises(ValueError, match='Positive'):

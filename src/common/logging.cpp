@@ -120,6 +120,11 @@ namespace lizardbyte::common::logging {
         if (!fs::is_directory(status)) {
           throw std::runtime_error("Expected a log rotation directory");
         }
+        // An existing active log permits only an empty staging directory.
+        if (fs::exists(fs::symlink_status(path_))) {
+          fs::remove(stage);
+          return;
+        }
 
         const auto ready = stage / "ready";
         if (regular_file_exists(stage / "0")) {

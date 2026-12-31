@@ -537,6 +537,25 @@ fn pending_rotation_keeps_the_active_log_when_its_backup_slot_is_occupied() {
 }
 
 #[test]
+fn preserves_all_files_when_the_active_log_conflicts_with_staging() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    let backup = directory.path().join("app.1.log");
+    let stage = directory.path().join("app.log.rotation");
+    fs::write(&path, b"active").unwrap();
+    fs::write(&backup, b"history").unwrap();
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("0"), b"conflicting active").unwrap();
+
+    assert!(RollingWriter::new(&path, 1, 1).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"active");
+    assert_eq!(fs::read(backup).unwrap(), b"history");
+    assert_eq!(fs::read(stage.join("0")).unwrap(), b"conflicting active");
+}
+
+#[test]
 fn an_open_writer_keeps_history_when_its_staging_directory_is_occupied() {
     use std::fs;
 

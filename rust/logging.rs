@@ -357,6 +357,10 @@ impl RollingWriter {
                 "expected a log rotation directory",
             ));
         }
+        // An existing active log permits only an empty staging directory.
+        if path_type(&self.path)?.is_some() {
+            return fs::remove_dir(&stage);
+        }
 
         let active = stage.join("0");
         let ready = stage.join("ready");

@@ -78,6 +78,7 @@ numbered backup slots before moving any files.
 Rotation uses a sibling directory named `application.log.rotation` to stage the closed active file and its
 backups. If a reader blocks the first rename, the active file and every numbered backup stay in place. If a
 later step fails, the sink reports the error and resumes the pending rotation on the next write or reopen.
+Recovery reports a conflict before moving files when the active log and a nonempty staging directory both exist.
 Keep the staging directory and the original backup count until the rotation finishes. The staging directory is
 removed on completion. A write that triggers a failed rotation is reported through the backend error handler
 and can be dropped.

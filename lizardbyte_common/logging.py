@@ -186,8 +186,10 @@ class RollingFileHandler(RotatingFileHandler):
         if not stat.S_ISDIR(mode):
             raise OSError(f'Expected a log rotation directory: {stage}')
 
-        self._stage_backups(stage)
-        self._publish_backups(stage)
+        # An existing active log permits only an empty staging directory.
+        if not _path_mode(Path(self.baseFilename)):
+            self._stage_backups(stage)
+            self._publish_backups(stage)
         stage.rmdir()
 
     def _stage_backups(self, stage: Path):

@@ -242,10 +242,25 @@ TEST_F(LoggingTest, RejectsOccupiedStagingPathsWithoutMovingHistory) {
   EXPECT_EQ(read_file(stage / "unrelated"), "keep");
   EXPECT_FALSE(std::filesystem::exists(directory / "app.1.log"));
   std::filesystem::remove(stage / "unrelated");
-  std::filesystem::remove(stage);
   logger->info("recovered");
   EXPECT_EQ(errors, 1);
   EXPECT_EQ(read_file(directory / "app.1.log"), first);
+  EXPECT_FALSE(std::filesystem::exists(stage));
+}
+
+TEST_F(LoggingTest, PreservesAllFilesWhenTheActiveLogConflictsWithStaging) {
+  const auto path = directory / "app.log";
+  const auto backup = directory / "app.1.log";
+  const auto stage = directory / "app.log.rotation";
+  std::ofstream(path) << "active";
+  std::ofstream(backup) << "history";
+  ASSERT_TRUE(std::filesystem::create_directory(stage));
+  std::ofstream(stage / "0") << "conflicting active";
+
+  EXPECT_THROW((void) logging::rolling_file_sink(path, 1, 1), std::filesystem::filesystem_error);
+  EXPECT_EQ(read_file(path), "active");
+  EXPECT_EQ(read_file(backup), "history");
+  EXPECT_EQ(read_file(stage / "0"), "conflicting active");
 }
 
 TEST_F(LoggingTest, PreservesAnExistingStagedBackupOnConflict) {
