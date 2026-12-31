@@ -9,6 +9,7 @@
 #include <cctype>
 #include <chrono>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -18,7 +19,6 @@
 
 // lib includes
 #include <spdlog/sinks/base_sink.h>
-#include <spdlog/sinks/rotating_file_sink.h>
 
 // local includes
 #include <lizardbyte/common/logging.h>
@@ -26,6 +26,73 @@
 namespace lizardbyte::common::logging {
   namespace {
     constexpr std::array<std::string_view, 7> names {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "CRITICAL", "OFF"};
+
+    class RollingFileSink final: public spdlog::sinks::base_sink<std::mutex> {
+    public:
+      RollingFileSink(std::filesystem::path path, std::size_t max_bytes, std::size_t backup_count):
+          path_(std::move(path)),
+          max_bytes_(max_bytes),
+          backup_count_(backup_count) {
+        if (path_.has_parent_path()) {
+          std::filesystem::create_directories(path_.parent_path());
+        }
+        stream_.exceptions(std::ios::badbit | std::ios::failbit);
+        open();
+      }
+
+    protected:
+      void sink_it_(const spdlog::details::log_msg &record) override {
+        spdlog::memory_buf_t text;
+        formatter_->format(record, text);
+        if (!stream_.is_open()) {
+          open();
+        }
+        if (current_size_ != 0 && current_size_ + text.size() > max_bytes_) {
+          rotate();
+        }
+        stream_.write(text.data(), static_cast<std::streamsize>(text.size()));
+        current_size_ += text.size();
+      }
+
+      void flush_() override {
+        if (stream_.is_open()) {
+          stream_.flush();
+        }
+      }
+
+    private:
+      void open() {
+        stream_.open(path_, std::ios::binary | std::ios::app);
+        current_size_ = std::filesystem::file_size(path_);
+      }
+
+      [[nodiscard]] std::filesystem::path backup_path(std::size_t index) const {
+        auto filename = path_.stem();
+        filename += "." + std::to_string(index);
+        filename += path_.extension();
+        return path_.parent_path() / filename;
+      }
+
+      void rotate() {
+        stream_.close();
+        for (auto index = backup_count_; index > 1; --index) {
+          const auto previous = backup_path(index - 1);
+          if (std::filesystem::exists(previous)) {
+            std::filesystem::rename(previous, backup_path(index));
+          }
+        }
+        // If a rename fails, leave the active path intact. The next record opens
+        // it in append mode and retries rotation using its actual size.
+        std::filesystem::rename(path_, backup_path(1));
+        open();
+      }
+
+      std::filesystem::path path_;
+      std::size_t max_bytes_;
+      std::size_t backup_count_;
+      std::ofstream stream_;
+      std::uintmax_t current_size_ = 0;
+    };
 
     class FormattedCallbackSink final: public spdlog::sinks::base_sink<std::mutex> {
     public:
@@ -137,10 +204,15 @@ namespace lizardbyte::common::logging {
   void Formatter::format(const spdlog::details::log_msg &record, spdlog::memory_buf_t &destination) {
     const auto label = names.at(static_cast<std::size_t>(record.level));
     const auto file = source_path(record.source.filename ? record.source.filename : "", options_.project_root);
-    const auto source = file == "unknown" || record.source.line <= 0 ? "unknown:?" : escaped(redact(file), true) + ":" + std::to_string(record.source.line);
     const auto category = record.logger_name.size() == 0 ? std::string("app") : std::string(record.logger_name.data(), record.logger_name.size());
     const auto time = timestamp_text(record.time);
-    const auto prefix = time + " [" + std::string(label) + "] [" + escaped(redact(category), true) + "] [" + source + "] ";
+    const auto thread = record.thread_id == 0 ? "?" : std::to_string(record.thread_id);
+    auto prefix = time + " [" + std::string(label) + "] [" + escaped(redact(category), true) + "] [thread=" + thread + "] ";
+    if (file != "unknown" && record.source.line > 0) {
+      prefix += "[" + escaped(redact(file), true) + ":" + std::to_string(record.source.line) + "] ";
+    } else if (record.source.line == external_source().line) {
+      prefix += "[external] ";
+    }
     const auto message = redact(std::string(record.payload.data(), record.payload.size()));
     record.color_range_start = destination.size() + time.size() + 2;
     record.color_range_end = record.color_range_start + label.size();
@@ -194,16 +266,17 @@ namespace lizardbyte::common::logging {
     sink->set_color(spdlog::level::info, sink->green);
     sink->set_color(spdlog::level::warn, sink->yellow);
     sink->set_color(spdlog::level::err, sink->red);
-    sink->set_color(spdlog::level::critical, sink->red_bold);
+    constexpr spdlog::string_view_t bright_red {"\033[91m", 5};
+    sink->set_color(spdlog::level::critical, bright_red);
 #endif
     return sink;
   }
 
-  spdlog::sink_ptr rolling_file_sink(const spdlog::filename_t &path, std::size_t max_bytes, std::size_t backup_count) {
+  spdlog::sink_ptr rolling_file_sink(const std::filesystem::path &path, std::size_t max_bytes, std::size_t backup_count) {
     if (max_bytes == 0 || backup_count == 0 || backup_count > 200000) {
       throw std::invalid_argument("Positive logging limits and at most 200000 backups are required");
     }
-    return std::make_shared<spdlog::sinks::rotating_file_sink_mt>(path, max_bytes, backup_count, false);
+    return std::make_shared<RollingFileSink>(path, max_bytes, backup_count);
   }
 
   spdlog::sink_ptr callback_sink(std::function<void(const std::string &)> callback) {

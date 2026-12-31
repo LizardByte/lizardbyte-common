@@ -17,7 +17,7 @@ Use native logging APIs rather than a second logging framework:
 Every physical line has this format, with one space separating fields:
 
 ```text
-2026-10-18T12:34:56.789Z [INFO] [network] [src/network/client.cpp:42] Connected
+2026-10-18T12:34:56.789Z [INFO] [network] [thread=4216] [src/network/client.cpp:42] Connected
 ```
 
 Timestamps are UTC, with exactly three fractional digits. Category is the native logger name
@@ -25,7 +25,11 @@ Timestamps are UTC, with exactly three fractional digits. Category is the native
 Severity names are `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, and `CRITICAL`.
 Sunshine's verbose maps to trace and fatal maps to critical. Python trace is level `5` (`TRACE`);
 use `logger.log(TRACE, ...)`. The Rust `log` facade has no critical level; use the native critical macro.
-Unknown source metadata is represented as `unknown:?`.
+The emitting thread appears after the category as `[thread=ID]` or `[thread=ID:name]` when the producer captured a
+name. Use `?` for a missing ID. IDs are backend-specific. Python records include names when enabled. Native
+spdlog records include the ID. Queue consumers use the captured metadata, so each line identifies the producer.
+Use `[external]` for a known external callback whose file and line are unavailable. When an internal record
+lacks a location, omit that field.
 
 Source locations keep the **entire path relative to the consuming project's root**, never just the basename.
 Pass that root explicitly at startup; it is not inferred from the current working directory or this dependency's
@@ -40,13 +44,14 @@ If a packaged build moves source files, supply the original build source root to
 Text is UTF-8 and files use LF on every OS. CRLF and bare CR in messages become line breaks;
 every resulting line repeats the original prefix. A trailing message newline produces an empty prefixed line.
 ASCII control bytes, including embedded ANSI escapes, become visible `\xNN` sequences.
-Brackets and controls in category and location fields are escaped to preserve the field boundaries.
+Brackets and controls in category, thread name, and location fields are escaped to preserve field boundaries.
 Terminal styling is added only by the output destination, never stored in files or callback text.
 
-The common palette is magenta trace, blue debug, green info, yellow warning, red error, and bold red critical.
-Only the **first severity label** of a record is styled, including for multiline records. Automatic mode disables
-color when redirected. C++ uses native Windows console attributes; Python and Rust use ANSI, so Windows hosts
-must enable virtual-terminal processing when necessary. Exact shades and bold rendering depend on the terminal.
+The common palette is magenta trace, blue debug, green info, yellow warning, red error, and bright red critical.
+The Rust backend uses red for critical because it exposes only the basic foreground colors. Only the **first
+severity word** is styled, with its brackets and all other text left plain. Automatic mode disables color when
+redirected. C++ uses native Windows console attributes. Python and Rust use ANSI, so Windows hosts may need
+to enable virtual-terminal processing.
 
 ## Rolling files
 
@@ -67,10 +72,10 @@ would **exceed** the size limit. Equality does not rotate. An oversized record i
 file and rotated before the next record. There is no startup truncation, compression, or time-based rotation.
 Writes flush before returning in the configured synchronous loggers; this is not an fsync/durability guarantee.
 
-The C++ implementation uses spdlog's native rotating sink. Python subclasses the standard rotating handler only
-to align byte accounting, filename placement, and Windows newlines. Rust's native rotator uses underscore names
-and counts the active file in retention, so a small `Write` adapter provides this exact contract while native
-spdlog-rs handles locking, formatting, dispatch, async delivery, and error handling.
+C++ uses a spdlog sink that opens native filesystem paths and preserves the active file if rotation fails.
+Python extends the standard rotating handler to align byte accounting, filename placement, and Windows newlines.
+Rust uses a `Write` adapter to match the backup names and count. On a failed rename, the sink reports the error,
+leaves the active file intact, and retries rotation when the next record arrives.
 
 **One sink or handler owns a given file path.** Share it between named loggers in a process. For multiprocessing,
 send worker records through a queue to one writer/listener, as Themerr already does. Independent processes,
@@ -99,7 +104,11 @@ logger->flush();
 ```
 
 The macro captures the call site without changing spdlog's formatting API. Native `logger->info(...)` calls
-remain available but have no source location. The factory does not register a global logger. It accepts trace
+omit the location field. Callback adapters can pass a native `spdlog::source_loc` with the original file and line,
+or `logger->log(logging::external_source(), level, message)` when the external source is unavailable.
+For UTF-8 input paths in C++17, use `std::filesystem::u8path(...)` before passing them to `rolling_file_sink`.
+Bundled spdlog supports wide filenames and its UTF-8 console mode on Windows. When supplying your own target,
+use the same compile definitions as that build. The factory does not register a global logger. It accepts trace
 and above; sink thresholds determine destinations. Set `logger->set_level` for an additional logger-wide filter.
 Factories configure immediate flushing. Keep shared sinks on the same formatting policy, since formatters belong
 to sinks. Installed package consumers use `find_package(lizardbyte-common CONFIG REQUIRED)`; spdlog is an exported
@@ -131,6 +140,9 @@ Install the same `lizardbyte-common` Python path dependency used for repository 
 under `lizardbyte_common`. Named loggers, filters, `stacklevel`, traceback/stack formatting, library loggers,
 `QueueHandler`/`QueueListener`, `MemoryHandler`, and third-party handlers remain native Python facilities.
 Attach `Formatter(root, secrets=[...])` to custom handlers too. Use `respect_handler_level=True` on QueueListener.
+Configure Flask logging before the app initializes its logger, and route Flask and Werkzeug records through
+the same handlers. Use one propagation path per record to avoid duplicate output. A callback adapter can set
+`lizardbyte_external=True` on a record without an original location.
 Only one listener owns rolling files. Stop listeners before closing handlers or calling `logging.shutdown()`.
 This module never clears or modifies existing root logger handlers or installs global exception hooks.
 
@@ -139,27 +151,33 @@ This module never clears or modifies existing root logger handlers or installs g
 ```toml
 [dependencies]
 lizardbyte-common = { path = "third-party/lizardbyte-common" }
+spdlog = { package = "spdlog-rs", version = "0.5.3" }
 ```
 
 ```rust
-use lizardbyte_common::logging::{self, spdlog, Formatter, BACKUP_COUNT, MAX_BYTES};
+use lizardbyte_common::logging::{self, Formatter, BACKUP_COUNT, MAX_BYTES};
+use spdlog::sink::SinkPropAccess;
 use spdlog::{Level, LevelFilter};
-use spdlog::sink::Sink;
 
-let format = Formatter::new(env!("CARGO_MANIFEST_DIR"), vec![]); // workspace apps pass workspace root
-let console = logging::console_sink()?;
-console.set_level_filter(LevelFilter::MoreSevereEqual(Level::Info));
-let file = logging::rolling_file_sink("logs/application.log", MAX_BYTES, BACKUP_COUNT)?;
-file.set_level_filter(LevelFilter::MoreSevereEqual(Level::Debug));
-let logger = logging::make_logger("network", vec![console, file], &format)?;
-spdlog::info!(logger: logger, "Connected to {}", "server");
-logger.flush();
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let format = Formatter::new(env!("CARGO_MANIFEST_DIR"), vec![]);
+    let console = logging::console_sink()?;
+    console.set_level_filter(LevelFilter::MoreSevereEqual(Level::Info));
+    let file = logging::rolling_file_sink("logs/application.log", MAX_BYTES, BACKUP_COUNT)?;
+    file.set_level_filter(LevelFilter::MoreSevereEqual(Level::Debug));
+    let logger = logging::make_logger("network", vec![console, file], &format)?;
+    spdlog::info!(logger: logger, "Connected to {}\nReady", "server");
+    logger.flush();
+    Ok(())
+}
 ```
 
-Native macros capture call-site locations. `spdlog::init_log_crate_proxy()` optionally bridges existing `log`
+Native macros capture call-site locations and require the direct `spdlog` dependency shown above.
+`spdlog::init_log_crate_proxy()` optionally bridges existing `log`
 callers (including Koko's dependencies); install it once in the application, choose its logger/filter, and set
-the facade's maximum level. Use an unnamed native logger to retain each `log` record's target/category.
+the facade's maximum level. Call `make_logger("", ...)` to preserve each `log` record's original target.
+Use a one-way adapter when forwarding `tracing` events. For external callbacks, `Formatter::render` accepts
+the captured `Thread` and an explicit `Source` before writing formatted text to a transport.
 Native `AsyncPoolSink` provides bounded asynchronous delivery; configure overflow and explicitly drain/join the
 pool on shutdown. `WriteSink` accepts any `Write + Send` transport, memory buffer, or bounded queue; the shared
 formatter supplies standard redacted text. Sinks shared between loggers must use the same formatter policy.
@@ -174,7 +192,7 @@ handlers; one failing destination does not prevent other native destinations fro
 error reporting separate from the failing transport to prevent recursion.
 
 Supply literal secret values through formatter configuration; longest values are replaced first, and empty
-values are ignored. Redaction covers rendered category, source path, message and Python tracebacks, without
+values are ignored. Redaction covers rendered category, thread name, source path, message and Python tracebacks, without
 changing records used by other handlers. It does **not** automatically discover credentials or sanitize arbitrary
 structured fields. A custom sink forwarding raw records must apply the same redaction policy. Queue records
 and native backtrace/raw ring buffers may retain unredacted data; restrict access and prefer formatted buffers.
@@ -185,20 +203,27 @@ The adjacent projects were reviewed for these migration needs:
 | Project | Existing behavior | Reusable integration path |
 | --- | --- | --- |
 | Koko | fern/log, colored categories/source, ANSI cleanup, password/token patterns, web log reader | `log` bridge, shared formatter/rolling writer, preserve application regex policy and update the reader |
-| Moonlight-XboxOG | bounded structured ring, independent file/debugger thresholds, startup console, optional locations | native retained/formatted sink plus callbacks for startup/xemu/overlay; keep NXDK/SDL adapters in consumer |
+| Sunshine-client (formerly Moonlight-XboxOG and One) | structured ring buffer, startup console, source locations, separate file and debugger thresholds | share formatting and rotation while preserving structured entries for the log viewer and platform output in the client |
 | support-bot | stdout, 10 MiB/five backups, warning-only Discord embeds, 50-message startup queue, async tasks, library thresholds | standard handlers plus bounded queue and formatted callback; Discord/event-loop/embed policy remains in bot |
 | Themerr | named channels, config/regex redaction, traceback hooks, multiprocessing queues, session log viewer, yt-dlp adapter | native named handlers/filters/listener; preserve exception, redaction and session-viewer policy in consumer |
-| Sunshine | Boost async dispatch, startup rotation, verbose/fatal, Android callback, flush/deinit, periodic min/max/average diagnostics | spdlog levels/async/error hooks and callback sinks; periodic statistics and Android adaptation remain in consumer |
-| One | Qt warnings and protocol log callbacks | Qt message handler and protocol callback feeding named native logger |
+| Sunshine | Boost async dispatch, FFmpeg and VA-API callbacks, Android output, startup rotation, periodic statistics | forward callbacks to named loggers that share one file sink. Preserve severity mappings and shutdown behavior, and update both web log parsers |
+| libdisplaydevice | severity filtering and a consumer log callback | route the existing callback to a named logger in the host |
+| tray | Qt messages forwarded through a C callback | map callback levels in the host and keep the C API intact |
+| libvirtualdisplay | command-line diagnostics, broker and helper events, Windows driver traces | standardize user-space diagnostics while preserving CLI output contracts, Windows Event Log, ETW, and WPP |
 | libvirtualhid | optional consumer callback, disable-on-exception, bounded Windows driver trace files | consumer callback into common logger; preserve ABI, exception containment and driver-platform ownership |
 
-No production common target depends on these projects, Discord, Qt, SDL, Boost.Log, or a network library.
-Platform console and driver integration still needs native consumer testing when those migrations happen.
+Keep adapters in the consuming projects. Give subsystems independent logger thresholds so video can log at
+DEBUG while FFmpeg stays at WARN. Preserve Sunshine's FFmpeg severity mapping, including codec failures at
+ERROR. Route VA-API, display, virtual HID, and Qt diagnostics through the host logger. During rollout, update
+both Sunshine web parsers to read legacy and shared formats so existing logs stay readable.
+Keep support diagnostics and severity labels in English. Emit UTF-8 with LF and no BOM in files, preserving
+Unicode names, paths, and third-party text. Convert other encodings at the adapter boundary.
 
 ## Validation
 
 `tests/fixtures/logging-format.txt` is a shared byte-for-byte golden fixture for all three implementations.
 Suites also cover project-root paths, Unicode size boundaries, append/restart, backup retention, oversized records,
 independent filters, named loggers, redacted callbacks, native failure handling, queues, and concurrency.
-Run `pytest`, the CMake GoogleTest executable, and `cargo test --locked --all-targets`.
+Run `pytest`, the CMake GoogleTest executable, and `cargo test --locked --workspace --all-targets`.
+The Rust workspace tests build the example as a consumer crate and compare redirected stdout with the log file.
 CI builds C++ and runs Python/Rust on Linux, macOS, and Windows; Rust also runs formatting, Clippy and rustdoc.

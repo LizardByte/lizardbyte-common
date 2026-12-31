@@ -35,7 +35,8 @@ The current tooling includes Python-managed helpers, reusable GitHub workflows, 
 ## 📝 Shared Logging
 
 C++, Python, and Rust consumers share UTC millisecond timestamps, severity/category/source fields,
-project-root-relative locations, console colors, redaction, and 10 MiB rolling files with five backups.
+producer thread metadata, project-root-relative locations, console colors, redaction, and 10 MiB rolling files
+with five backups.
 Use multiple named loggers with independently filtered console, file, callback/webhook, or native sinks.
 See the [logging contract and consumer examples](docs/logging.md), including the migration needs identified
 in every project listed in [roadmap issue 186](https://github.com/LizardByte/roadmap/issues/186).

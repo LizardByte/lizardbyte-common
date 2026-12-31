@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use spdlog::sink::{Sink, WriteSink};
 use spdlog::{Level, LevelFilter};
 
-use crate::logging::{self, Formatter, RollingWriter};
+use crate::logging::{self, Formatter, RollingWriter, Source, Thread};
 
 #[test]
 fn shared_golden_bytes() {
@@ -14,6 +14,10 @@ fn shared_golden_bytes() {
         vec!["secret".into(), "secret-long".into(), "".into()],
     );
     let time = UNIX_EPOCH + Duration::from_millis(123);
+    let thread = Thread {
+        id: Some(42),
+        name: None,
+    };
     let mut actual = String::new();
     for level in [
         Level::Trace,
@@ -27,10 +31,11 @@ fn shared_golden_bytes() {
             time,
             level,
             "network",
-            Some(("/workspace/project/src/client.cpp", 42)),
+            thread,
+            Source::Location("/workspace/project/src/client.cpp", 42),
             "héllo",
         );
-        assert!(!text[range].contains('['));
+        assert_eq!(&text[range], level.as_str().to_ascii_uppercase());
         actual += &text;
     }
     actual += &formatter
@@ -38,12 +43,40 @@ fn shared_golden_bytes() {
             time,
             Level::Info,
             "net]\n",
-            Some(("/workspace/project/src/client.cpp", 42)),
+            thread,
+            Source::Location("/workspace/project/src/client.cpp", 42),
             "secret-long\r\nnext\t\x1b[31m",
         )
         .0;
     actual += &formatter
-        .render(time, Level::Info, "", None, "metadata absent")
+        .render(
+            time,
+            Level::Info,
+            "",
+            Thread::default(),
+            Source::Unknown,
+            "metadata absent",
+        )
+        .0;
+    actual += &formatter
+        .render(
+            time,
+            Level::Error,
+            "codec",
+            thread,
+            Source::External,
+            "no source",
+        )
+        .0;
+    actual += &formatter
+        .render(
+            time,
+            Level::Warn,
+            "codec",
+            thread,
+            Source::Location("/deps/codec.cpp", 9),
+            "original source",
+        )
         .0;
     assert_eq!(
         actual.as_bytes(),
@@ -55,13 +88,28 @@ fn shared_golden_bytes() {
 fn empty_messages_and_trailing_newlines_are_preserved() {
     let formatter = Formatter::default();
     let time = UNIX_EPOCH + Duration::from_millis(123);
-    let prefix = "1970-01-01T00:00:00.123Z [INFO] [app] [unknown:?] ";
+    let thread = Thread {
+        id: None,
+        name: Some("worker"),
+    };
+    let prefix = "1970-01-01T00:00:00.123Z [INFO] [app] [thread=?:worker] ";
     assert_eq!(
-        formatter.render(time, Level::Info, "", None, "").0,
+        formatter
+            .render(time, Level::Info, "", thread, Source::Location("", 1), "")
+            .0,
         format!("{prefix}\n")
     );
     assert_eq!(
-        formatter.render(time, Level::Info, "", None, "x\r").0,
+        formatter
+            .render(
+                time,
+                Level::Info,
+                "",
+                thread,
+                Source::Location("unused", 0),
+                "x\r"
+            )
+            .0,
         format!("{prefix}x\n{prefix}\n")
     );
 }
@@ -93,7 +141,8 @@ fn rotation_preserves_exact_boundary_unicode_and_restart() {
             UNIX_EPOCH + Duration::from_millis(123),
             Level::Info,
             "test",
-            None,
+            Thread::default(),
+            Source::Unknown,
             "é",
         )
         .0;
@@ -112,6 +161,63 @@ fn rotation_preserves_exact_boundary_unicode_and_restart() {
         (text.clone() + &text).as_bytes()
     );
     assert!(!path.with_file_name("application.3.log").exists());
+}
+
+#[test]
+fn unnamed_logger_keeps_facade_targets_and_native_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bridge.log");
+    let sink =
+        logging::rolling_file_sink(&path, logging::MAX_BYTES, logging::BACKUP_COUNT).unwrap();
+    let logger = logging::make_logger("", vec![sink], &Formatter::default()).unwrap();
+    spdlog::init_log_crate_proxy().unwrap();
+    spdlog::log_crate_proxy().set_logger(Some(logger.clone()));
+    log::set_max_level(log::LevelFilter::Info);
+    log::warn!(target: "player::video", "via log");
+    spdlog::info!(logger: logger, "native");
+    logger.flush();
+    spdlog::log_crate_proxy().set_logger(None);
+    let output = std::fs::read_to_string(path).unwrap();
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("[WARN] [player::video] [thread="));
+    assert!(lines[0].ends_with("via log"));
+    assert!(lines[1].contains("[INFO] [app] [thread="));
+    assert!(lines[1].ends_with("native"));
+}
+
+#[test]
+fn async_sink_retains_the_producer_thread_on_each_line() {
+    use spdlog::sink::AsyncPoolSink;
+    use spdlog::ThreadPool;
+
+    let sync = WriteSink::builder()
+        .target(Vec::<u8>::new())
+        .build_arc()
+        .unwrap();
+    let queued = WriteSink::builder()
+        .target(Vec::<u8>::new())
+        .build_arc()
+        .unwrap();
+    let pool = ThreadPool::builder().build_arc().unwrap();
+    let asynchronous = AsyncPoolSink::builder()
+        .sink(queued.clone())
+        .thread_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let logger = logging::make_logger(
+        "worker",
+        vec![sync.clone(), asynchronous],
+        &Formatter::default(),
+    )
+    .unwrap();
+    spdlog::info!(logger: logger, "first line\nsecond line");
+    drop(logger);
+    drop(pool);
+    let output = String::from_utf8(queued.clone_target()).unwrap();
+    assert_eq!(output.as_bytes(), sync.clone_target());
+    assert_eq!(output.matches("[thread=").count(), 2);
+    assert!(output.ends_with("second line\n"));
 }
 
 #[test]

@@ -14,6 +14,7 @@
 
 // lib includes
 #include <spdlog/async.h>
+#include <spdlog/details/os.h>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/sinks/ringbuffer_sink.h>
 
@@ -30,13 +31,17 @@ namespace {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
   }
 
-  std::string render(logging::Formatter &formatter, spdlog::level::level_enum level, const std::string &category, const std::string &message, const char *file = "/workspace/project/src/client.cpp", int line = 42) {
-    spdlog::details::log_msg record {spdlog::log_clock::time_point(123ms), spdlog::source_loc {file, line, "test"}, category, level, message};
+  std::string render(logging::Formatter &formatter, spdlog::level::level_enum level, const std::string &category, const std::string &message, spdlog::source_loc source = {"/workspace/project/src/client.cpp", 42, "test"}, std::size_t thread_id = 42) {
+    spdlog::details::log_msg record {spdlog::log_clock::time_point(123ms), source, category, level, message};
+    record.thread_id = thread_id;
     spdlog::memory_buf_t output;
     formatter.format(record, output);
     constexpr std::array<const char *, 6> labels {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "CRITICAL"};
-    EXPECT_EQ(std::string(output.data() + record.color_range_start, record.color_range_end - record.color_range_start), labels.at(static_cast<std::size_t>(level)));
-    return {output.data(), output.size()};
+    const auto label = labels.at(static_cast<std::size_t>(level));
+    std::string rendered(output.data(), output.size());
+    EXPECT_EQ(record.color_range_start, rendered.find(" [") + 2);
+    EXPECT_EQ(rendered.substr(record.color_range_start, record.color_range_end - record.color_range_start), label);
+    return rendered;
   }
 
   class LoggingTest: public testing::Test {
@@ -61,7 +66,9 @@ TEST(LoggingFormat, MatchesSharedGoldenBytes) {
     actual += render(formatter, level, "network", u8"héllo");
   }
   actual += render(formatter, spdlog::level::info, "net]\n", "secret-long\r\nnext\t\033[31m");
-  actual += render(formatter, spdlog::level::info, "", "metadata absent", "", 0);
+  actual += render(formatter, spdlog::level::info, "", "metadata absent", {}, 0);
+  actual += render(formatter, spdlog::level::err, "codec", "no source", logging::external_source());
+  actual += render(formatter, spdlog::level::warn, "codec", "original source", {"/deps/codec.cpp", 9, ""});
   EXPECT_EQ(actual, read_file(std::filesystem::path(LOGGING_FIXTURE_DIR) / "logging-format.txt"));
   auto cloned = formatter.clone();
   EXPECT_NE(cloned, nullptr);
@@ -69,9 +76,9 @@ TEST(LoggingFormat, MatchesSharedGoldenBytes) {
 
 TEST(LoggingFormat, PreservesEmptyMessagesAndTrailingNewlines) {
   logging::Formatter formatter;
-  const std::string prefix = "1970-01-01T00:00:00.123Z [INFO] [app] [unknown:?] ";
-  EXPECT_EQ(render(formatter, spdlog::level::info, "", "", "", 0), prefix + '\n');
-  EXPECT_EQ(render(formatter, spdlog::level::info, "", "x\r", "", 0), prefix + "x\n" + prefix + '\n');
+  const std::string prefix = "1970-01-01T00:00:00.123Z [INFO] [app] [thread=42] ";
+  EXPECT_EQ(render(formatter, spdlog::level::info, "", "", {}), prefix + '\n');
+  EXPECT_EQ(render(formatter, spdlog::level::info, "", "x\r", {}), prefix + "x\n" + prefix + '\n');
 }
 
 TEST(LoggingFormat, ResolvesProjectRootWithoutWorkingDirectory) {
@@ -95,9 +102,9 @@ TEST(LoggingFormat, RejectsTimestampsOutsideTheMsvcUtcRange) {
 TEST_F(LoggingTest, RotatesByUtf8BytesAndRetainsBackupsAcrossRestart) {
   const auto path = directory / "application.log";
   logging::Formatter formatter;
-  const auto text = render(formatter, spdlog::level::info, "test", u8"é", "", 0);
+  const auto text = render(formatter, spdlog::level::info, "test", u8"é", {}, spdlog::details::os::thread_id());
   for (int i = 0; i < 7; ++i) {
-    auto logger = logging::make_logger("test", {logging::rolling_file_sink(path.string(), text.size() * 2, 2)});
+    auto logger = logging::make_logger("test", {logging::rolling_file_sink(path, text.size() * 2, 2)});
     logger->log(spdlog::log_clock::time_point(123ms), {}, spdlog::level::info, u8"é");
     logger->flush();
   }
@@ -108,11 +115,34 @@ TEST_F(LoggingTest, RotatesByUtf8BytesAndRetainsBackupsAcrossRestart) {
 }
 
 TEST_F(LoggingTest, OversizedRecordIsNotSplitOrRotatedFromEmptyFile) {
-  auto logger = logging::make_logger("test", {logging::rolling_file_sink((directory / "large.log").string(), 1, 1)});
+  auto logger = logging::make_logger("test", {logging::rolling_file_sink(directory / "large.log", 1, 1)});
   logger->info("complete record");
   EXPECT_FALSE(std::filesystem::exists(directory / "large.1.log"));
   logger->info("next record");
   EXPECT_NE(read_file(directory / "large.1.log").find("complete record"), std::string::npos);
+}
+
+TEST_F(LoggingTest, BlockedRotationPreservesActiveFileAndRetries) {
+  const auto path = directory / std::filesystem::u8path(u8"\u65e5\u672c\u8a9e") / "app.log";
+  const auto backup = path.parent_path() / "app.1.log";
+  auto logger = logging::make_logger("test", {logging::rolling_file_sink(path, 1, 1)});
+  int errors = 0;
+  logger->set_error_handler([&](const auto &) {
+    ++errors;
+  });
+  logger->info(u8"\u6700\u521d");
+  const auto first = read_file(path);
+  ASSERT_NE(first.find(u8"\u6700\u521d"), std::string::npos);
+  ASSERT_TRUE(std::filesystem::create_directory(backup));
+  std::ofstream(backup / "keep") << "occupied";
+  logger->info("blocked");
+  EXPECT_EQ(errors, 1);
+  EXPECT_EQ(read_file(path), first);
+  ASSERT_TRUE(std::filesystem::remove(backup / "keep"));
+  ASSERT_TRUE(std::filesystem::remove(backup));
+  logger->info(u8"\u56de\u5fa9");
+  EXPECT_EQ(read_file(backup), first);
+  EXPECT_NE(read_file(path).find(u8"\u56de\u5fa9"), std::string::npos);
 }
 
 TEST(LoggingIntegration, MultipleNamedLoggersShareIndependentlyFilteredSinks) {
@@ -170,13 +200,21 @@ TEST(LoggingIntegration, ConcurrentAndAsyncDeliveryUseNativeSinks) {
     worker.join();
   }
   EXPECT_EQ(count, 200);
+  std::string queued;
+  auto async_sink = logging::callback_sink([&](const auto &text) {
+    queued = text;
+  });
+  async_sink->set_formatter(std::make_unique<logging::Formatter>());
   {
     auto pool = std::make_shared<spdlog::details::thread_pool>(16, 1);
-    auto async = std::make_shared<spdlog::async_logger>("async", callback, pool, spdlog::async_overflow_policy::block);
-    async->info("queued");
+    auto async = std::make_shared<spdlog::async_logger>("async", async_sink, pool, spdlog::async_overflow_policy::block);
+    async->log(logging::external_source(), spdlog::level::info, "queued\nsecond line");
     async->flush();
   }
-  EXPECT_EQ(count, 201);
+  const auto origin = "[thread=" + std::to_string(spdlog::details::os::thread_id()) + "] [external] ";
+  EXPECT_NE(queued.find(origin + "queued\n"), std::string::npos);
+  EXPECT_NE(queued.find(origin + "second line\n"), std::string::npos);
+  EXPECT_EQ(queued.find('\033'), std::string::npos);
 }
 
 TEST(LoggingIntegration, RejectsInvalidConfigurationAndSupportsPlainConsole) {

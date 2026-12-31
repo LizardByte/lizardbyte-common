@@ -15,7 +15,7 @@ TRACE = 5
 MAX_BYTES = 10 * 1024 * 1024
 BACKUP_COUNT = 5
 _LABELS = ((50, 'CRITICAL'), (40, 'ERROR'), (30, 'WARN'), (20, 'INFO'), (10, 'DEBUG'), (0, 'TRACE'))
-_COLORS = {'TRACE': '35', 'DEBUG': '34', 'INFO': '32', 'WARN': '33', 'ERROR': '31', 'CRITICAL': '1;31'}
+_COLORS = {'TRACE': '35', 'DEBUG': '34', 'INFO': '32', 'WARN': '33', 'ERROR': '31', 'CRITICAL': '91'}
 
 
 def source_path(file: str, project_root: str) -> str:
@@ -42,7 +42,7 @@ def _escape(text: str, field: bool = False) -> str:
 
 
 class Formatter(logging.Formatter):
-    """UTC milliseconds, severity, logger name, project-relative file:line, message.
+    """UTC milliseconds, severity, logger name, producer thread, optional source, and message.
 
     Literal secrets are removed from formatted text, including tracebacks and
     metadata. This does not mutate LogRecords used by other handlers.
@@ -59,16 +59,25 @@ class Formatter(logging.Formatter):
             text = text.replace(secret, '***')
         return text
 
+    def _thread(self, record: logging.LogRecord) -> str:
+        thread = str(record.thread or '?')
+        if record.threadName:
+            thread += ':' + _escape(self._redact(record.threadName), True)
+        return f'[thread={thread}]'
+
+    def _location(self, record: logging.LogRecord) -> str:
+        path = source_path(record.pathname, self.project_root)
+        if path != 'unknown' and record.lineno > 0:
+            return f' [{_escape(self._redact(path), True)}:{record.lineno}]'
+        return ' [external]' if getattr(record, 'lizardbyte_external', False) else ''
+
     def format(self, record: logging.LogRecord) -> str:
         """Format without a terminal newline, as expected by logging.Handler."""
         timestamp = datetime.fromtimestamp(record.created, UTC).isoformat(timespec='milliseconds')
         timestamp = timestamp.replace('+00:00', 'Z')
         label = next(label for minimum, label in _LABELS if record.levelno >= minimum)
-        path = source_path(record.pathname, self.project_root)
-        location = 'unknown:?'
-        if path != 'unknown' and record.lineno > 0:
-            location = f'{_escape(self._redact(path), True)}:{record.lineno}'
-        prefix = f'{timestamp} [{label}] [{_escape(self._redact(record.name or "app"), True)}] [{location}] '
+        category = _escape(self._redact(record.name or 'app'), True)
+        prefix = f'{timestamp} [{label}] [{category}] {self._thread(record)}{self._location(record)} '
         message = record.getMessage()
         if record.exc_info:
             message += '\n' + self.formatException(record.exc_info)
@@ -130,6 +139,8 @@ class RollingFileHandler(RotatingFileHandler):
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
         """Rotate before an incoming record would exceed the byte limit."""
+        if self.stream is None:
+            self.stream = self._open()
         self.stream.flush()
         size = Path(self.baseFilename).stat().st_size
         incoming = len((self.format(record) + self.terminator).encode('utf-8'))

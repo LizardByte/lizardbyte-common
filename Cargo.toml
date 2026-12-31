@@ -12,9 +12,15 @@ include = ["rust/**", "tests/fixtures/logging-format.txt", "docs/logging.md", "C
 [lib]
 path = "rust/lib.rs"
 
+[workspace]
+members = ["tests/rust-consumer"]
+default-members = ["."]
+resolver = "2"
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 spdlog = { package = "spdlog-rs", version = "0.5.3", features = ["log", "source-location", "multi-thread"] }
 
 [dev-dependencies]
+log = "0.4"
 tempfile = "3.23"

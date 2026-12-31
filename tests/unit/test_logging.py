@@ -7,6 +7,7 @@ from logging.handlers import MemoryHandler, QueueHandler, QueueListener
 from pathlib import Path
 from queue import Queue
 import sys
+import threading
 
 import pytest
 
@@ -16,6 +17,8 @@ from lizardbyte_common import logging as common
 def record(level=logging.INFO, name='network', message='héllo', file='/workspace/project/src/client.cpp', line=42):
     value = logging.LogRecord(name, level, file, line, message, (), None)
     value.created = 0.123
+    value.thread = 42
+    value.threadName = None
     return value
 
 
@@ -23,13 +26,23 @@ def test_shared_golden_bytes():
     formatter = common.Formatter('/workspace/project', secrets=['secret', 'secret-long', ''])
     actual = ''.join(formatter.format(record(level)) + '\n' for level in [5, 10, 20, 30, 40, 50])
     actual += formatter.format(record(name='net]\n', message='secret-long\r\nnext\t\x1b[31m')) + '\n'
-    actual += formatter.format(record(name='', message='metadata absent', file='', line=0)) + '\n'
+    missing = record(name='', message='metadata absent', file='', line=0)
+    missing.thread = None
+    actual += formatter.format(missing) + '\n'
+    external = record(logging.ERROR, name='codec', message='no source', file='', line=0)
+    external.lizardbyte_external = True
+    actual += formatter.format(external) + '\n'
+    external.levelno = logging.WARNING
+    external.pathname = '/deps/codec.cpp'
+    external.lineno = 9
+    external.msg = 'original source'
+    actual += formatter.format(external) + '\n'
     fixture = Path(__file__).parents[1] / 'fixtures/logging-format.txt'
     assert actual.encode() == fixture.read_bytes()
 
 
 def test_empty_messages_and_trailing_newlines():
-    prefix = '1970-01-01T00:00:00.123Z [INFO] [app] [unknown:?] '
+    prefix = '1970-01-01T00:00:00.123Z [INFO] [app] [thread=42] '
     formatter = common.Formatter()
     assert formatter.format(record(name='', message='', file='', line=0)) == prefix
     assert formatter.format(record(name='', message='x\r', file='', line=0)) == prefix + 'x\n' + prefix
@@ -47,10 +60,10 @@ def test_source_paths(file, root, expected):
 
 
 def test_color_only_marks_first_severity():
-    text = common.Formatter(color=True).format(record(message='first\nsecond'))
+    text = common.Formatter(color=True).format(record(logging.CRITICAL, message='first\nsecond'))
     assert text.count('\x1b[') == 2
-    assert '[\x1b[32mINFO\x1b[0m]' in text
-    assert '\n1970-01-01T00:00:00.123Z [INFO]' in text
+    assert '[\x1b[91mCRITICAL\x1b[0m]' in text
+    assert '\n1970-01-01T00:00:00.123Z [CRITICAL]' in text
 
 
 def test_console_detects_terminal_and_keeps_stream_owned(monkeypatch):
@@ -61,7 +74,7 @@ def test_console_detects_terminal_and_keeps_stream_owned(monkeypatch):
     assert '\x1b[32m' in stream.getvalue()
     handler.close()
     assert not stream.closed
-    plain = common.console_handler(stream=io.StringIO(), color=False)
+    plain = common.console_handler(stream=io.StringIO())
     assert '\x1b' not in plain.format(record())
     monkeypatch.setattr(sys, 'stdout', stream)
     assert common.console_handler().stream is stream
@@ -75,10 +88,12 @@ def test_traceback_stack_and_cached_exception_are_redacted():
     except ValueError:
         value.exc_info = sys.exc_info()
     value.stack_info = 'stack secret'
+    value.threadName = 'secret]\n'
     formatter = common.Formatter(secrets=['secret'])
     output = formatter.format(value)
     assert 'ValueError: ***' in output
     assert 'stack ***' in output
+    assert r'[thread=42:***\x5d\x0a]' in output
     assert 'secret' not in output
     assert value.args == ('secret',)
     value.exc_info = None
@@ -109,6 +124,29 @@ def test_oversized_record_is_preserved_and_no_empty_backup(tmp_path):
     handler.handle(record(message='next record'))
     handler.close()
     assert b'complete record' in path.with_name('large.1.log').read_bytes()
+
+
+def test_blocked_rotation_preserves_active_file_and_retries(tmp_path, monkeypatch):
+    path = tmp_path / 'app.log'
+    backup = tmp_path / 'app.1.log'
+    handler = common.RollingFileHandler(path, max_bytes=1, backup_count=1)
+    errors = []
+    monkeypatch.setattr(handler, 'handleError', errors.append)
+    try:
+        handler.handle(record(message='first'))
+        first = path.read_bytes()
+        backup.mkdir()
+        blocked = record(message='blocked')
+        handler.handle(blocked)
+        assert errors == [blocked]
+        assert path.read_bytes() == first
+        backup.rmdir()
+        handler.handle(record(message='recovered'))
+        assert errors == [blocked]
+    finally:
+        handler.close()
+    assert backup.read_bytes() == first
+    assert b'recovered' in path.read_bytes()
 
 
 @pytest.mark.parametrize(('max_bytes', 'backups'), [(0, 1), (1, 0), (1, 200001)])
@@ -167,9 +205,12 @@ def test_bounded_startup_buffer_and_async_queue():
     logger = logging.Logger('worker', common.TRACE)
     logger.addHandler(QueueHandler(queue))
     listener.start()
-    logger.info('asynchronous')
+    logger.info('asynchronous\nsecond line')
     listener.stop()
+    origin = f'[thread={threading.get_ident()}:{threading.current_thread().name}]'
+    assert received[-1].count(origin) == 2
     assert 'asynchronous' in received[-1]
+    assert 'second line' in received[-1]
     memory.close()
 
 

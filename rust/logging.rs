@@ -16,13 +16,35 @@ use spdlog::sink::{Sink, StdStreamSink, WriteSink};
 use spdlog::terminal_style::{Color, Style, StyleMode};
 use spdlog::{Level, LevelFilter, Logger, Record, StringBuf};
 
-/// Native logging types and macros are available without a second dependency.
+/// Native logging types are available through this re-export.
+/// Macro callers need a direct Cargo dependency named spdlog for macro expansion.
 pub use spdlog;
 
 /// Default maximum active log size: 10 MiB.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Default number of retained backups, excluding the active file.
 pub const BACKUP_COUNT: usize = 5;
+
+/// Thread metadata captured by the producer of a record.
+#[derive(Clone, Copy, Default)]
+pub struct Thread<'a> {
+    /// Backend-specific thread ID, if available.
+    pub id: Option<u64>,
+    /// Thread name, if the producer captured one.
+    pub name: Option<&'a str>,
+}
+
+/// Original source location or provenance of a record.
+#[derive(Clone, Copy, Default)]
+pub enum Source<'a> {
+    /// No source metadata was supplied.
+    #[default]
+    Unknown,
+    /// A known external callback without its original file and line.
+    External,
+    /// The original file and line, including for dependencies.
+    Location(&'a str, u32),
+}
 
 /// Normalize separators and remove the consuming project's absolute source root.
 /// External absolute paths and relative compiler paths keep their full location.
@@ -89,7 +111,8 @@ impl Formatter {
             .fold(text.to_owned(), |text, secret| text.replace(secret, "***"))
     }
 
-    /// Format external diagnostic fields with the same policy as native records.
+    /// Format diagnostic fields with the same policy as native records.
+    /// Capture thread metadata before queueing the record.
     /// The returned byte range identifies the first severity label for coloring.
     #[must_use]
     pub fn render(
@@ -97,7 +120,8 @@ impl Formatter {
         time: SystemTime,
         level: Level,
         category: &str,
-        location: Option<(&str, u32)>,
+        thread: Thread<'_>,
+        source: Source<'_>,
         message: &str,
     ) -> (String, Range<usize>) {
         let time: DateTime<Utc> = time.into();
@@ -110,16 +134,26 @@ impl Formatter {
             Level::Error => "ERROR",
             Level::Critical => "CRITICAL",
         };
-        let source = match location {
-            Some((file, line)) if !file.is_empty() && line > 0 => format!(
-                "{}:{line}",
-                escape(&self.redact(&source_path(file, &self.project_root)), true)
-            ),
-            _ => "unknown:?".into(),
+        let source = match source {
+            Source::Location(file, line) if line > 0 => {
+                let path = source_path(file, &self.project_root);
+                if path == "unknown" {
+                    String::new()
+                } else {
+                    format!(" [{}:{line}]", escape(&self.redact(&path), true))
+                }
+            }
+            Source::External => " [external]".into(),
+            _ => String::new(),
         };
+        let mut thread_id = thread.id.map_or_else(|| "?".into(), |id| id.to_string());
+        if let Some(name) = thread.name.filter(|name| !name.is_empty()) {
+            thread_id.push(':');
+            thread_id.push_str(&escape(&self.redact(name), true));
+        }
         let category = if category.is_empty() { "app" } else { category };
         let prefix = format!(
-            "{timestamp} [{label}] [{}] [{source}] ",
+            "{timestamp} [{label}] [{}] [thread={thread_id}]{source} ",
             escape(&self.redact(category), true)
         );
         let message = self
@@ -142,14 +176,18 @@ impl NativeFormatter for Formatter {
         destination: &mut StringBuf,
         context: &mut FormatterContext,
     ) -> spdlog::Result<()> {
-        let location = record
-            .source_location()
-            .map(|source| (source.file(), source.line()));
+        let source = record.source_location().map_or(Source::Unknown, |source| {
+            Source::Location(source.file(), source.line())
+        });
         let (text, range) = self.render(
             record.time(),
             record.level(),
             record.logger_name().unwrap_or("app"),
-            location,
+            Thread {
+                id: Some(record.tid()),
+                name: None,
+            },
+            source,
             record.payload(),
         );
         let offset = destination.len();
@@ -160,6 +198,7 @@ impl NativeFormatter for Formatter {
 }
 
 /// Configure an unregistered native logger. Each sink keeps its own filter.
+/// An empty name lets the log facade categorize records by their original targets.
 pub fn make_logger(
     name: &str,
     sinks: Vec<Arc<dyn Sink>>,
@@ -168,8 +207,11 @@ pub fn make_logger(
     for sink in &sinks {
         sink.set_formatter(Box::new(formatter.clone()));
     }
-    Logger::builder()
-        .name(name)
+    let mut builder = Logger::builder();
+    if !name.is_empty() {
+        builder.name(name);
+    }
+    builder
         .sinks(sinks)
         .level_filter(LevelFilter::All)
         .flush_level_filter(LevelFilter::All)
@@ -190,12 +232,7 @@ pub fn console_sink() -> spdlog::Result<Arc<StdStreamSink>> {
         (Level::Error, Color::Red),
         (Level::Critical, Color::Red),
     ] {
-        let mut style = Style::builder();
-        style.color(color);
-        if level == Level::Critical {
-            style.bold();
-        }
-        sink.set_style(level, style.build());
+        sink.set_style(level, Style::builder().color(color).build());
     }
     Ok(Arc::new(sink))
 }

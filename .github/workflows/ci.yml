@@ -372,7 +372,11 @@ jobs:
           cmake -S tests/consumer -B cmake-build-consumer -G Ninja \
             -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/cmake-build-install/install"
           cmake --build cmake-build-consumer
-          ./cmake-build-consumer/logging_consumer
+          output=$(./cmake-build-consumer/logging_consumer)
+          test "$(printf '%s\n' "$output" | grep -cE 'Z \[CRITICAL\] \[consumer\] \[thread=')" -eq 2
+          if [[ "$output" == *$'\033'* ]]; then
+            exit 1
+          fi
 
       - name: Test installed consumer MSVC
         if: matrix.kind == 'msvc'
@@ -380,7 +384,13 @@ jobs:
           cmake -S tests/consumer -B cmake-build-consumer -A x64 `
             -DCMAKE_PREFIX_PATH="$env:GITHUB_WORKSPACE/cmake-build-install/install"
           cmake --build cmake-build-consumer --config Release
-          ./cmake-build-consumer/Release/logging_consumer.exe
+          $output = ./cmake-build-consumer/Release/logging_consumer.exe
+          if ($LASTEXITCODE -ne 0 -or @($output -match 'Z \[CRITICAL\] \[consumer\] \[thread=').Count -ne 2) {
+            throw "Expected two plain critical log lines"
+          }
+          if ($output -match '\x1b') {
+            throw "Found terminal styling in redirected output"
+          }
 
       - name: Upload report artifact
         if: >-
@@ -429,10 +439,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --locked --all-targets
+        run: cargo test --locked --workspace --all-targets
 
       - name: Documentation
         run: cargo doc --locked --no-deps

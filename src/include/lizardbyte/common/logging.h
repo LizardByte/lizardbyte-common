@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -28,6 +29,12 @@ namespace lizardbyte::common::logging {
   /// @param project_root Absolute source root of the consuming application.
   /// @return Normalized source path, or unknown when no file was supplied.
   [[nodiscard]] std::string source_path(std::string file, std::string project_root);
+
+  /// Mark a known external callback whose original source location is unavailable.
+  /// @return A marker to pass to the native logger in place of its source location.
+  [[nodiscard]] constexpr spdlog::source_loc external_source() {
+    return {nullptr, -1, nullptr};
+  }
 
   /// Standard UTC formatter. Every physical message line receives a complete prefix.
   /// Native console sinks color the first severity label; files always contain plain UTF-8/LF.
@@ -66,12 +73,12 @@ namespace lizardbyte::common::logging {
 
   /// Size rotation: append at startup, app.log -> app.1.log, newest backup first.
   /// One shared sink must own each path; defaults are 10 MiB and five backups.
-  /// Both limits must be positive, with at most 200000 backups (spdlog's limit).
+  /// Both limits must be positive, with at most 200000 backups.
   /// @param path Active log filename. Missing parent directories are created.
   /// @param max_bytes Size limit measured in formatted UTF-8 bytes.
   /// @param backup_count Number of retained backups, excluding the active file.
-  /// @return A thread-safe native rotating file sink in append mode.
-  [[nodiscard]] spdlog::sink_ptr rolling_file_sink(const spdlog::filename_t &path, std::size_t max_bytes = 10 * 1024 * 1024, std::size_t backup_count = 5);
+  /// @return A thread-safe spdlog sink that opens native filesystem paths in append mode.
+  [[nodiscard]] spdlog::sink_ptr rolling_file_sink(const std::filesystem::path &path, std::size_t max_bytes = 10 * 1024 * 1024, std::size_t backup_count = 5);
 
   /// Deliver complete standard, redacted text to a transport or bounded queue.
   /// Native spdlog locking/error handling applies; do not recursively log to this sink.
