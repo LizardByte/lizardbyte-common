@@ -351,13 +351,35 @@ fn invalid_limits_and_open_failures_are_reported() {
 
 #[test]
 fn invalid_paths_and_blocked_parent_directories_return_errors() {
-    // An empty relative path has no parent and must fail without creating a file.
     assert!(RollingWriter::new("", 10, 1).is_err());
     let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().ancestors().last().unwrap();
+    assert_eq!(
+        RollingWriter::new(root, 10, 1).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
     let parent = directory.path().join("not-a-directory");
     std::fs::write(&parent, b"keep this file").unwrap();
     assert!(RollingWriter::new(parent.join("app.log"), 10, 1).is_err());
     assert_eq!(std::fs::read(parent).unwrap(), b"keep this file");
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_errors_when_checking_the_rotation_path() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let filename = "a".repeat(255);
+    let path = directory.path().join(&filename);
+    fs::write(&path, b"existing log").unwrap();
+    let stage = directory.path().join(format!("{filename}.rotation"));
+    let expected = fs::symlink_metadata(stage).unwrap_err();
+    assert_ne!(expected.kind(), std::io::ErrorKind::NotFound);
+
+    let error = RollingWriter::new(&path, 1, 1).err().unwrap();
+    assert_eq!(error.raw_os_error(), expected.raw_os_error());
+    assert_eq!(fs::read(path).unwrap(), b"existing log");
 }
 
 #[test]
@@ -489,6 +511,32 @@ fn rejects_conflicts_in_rotation_staging_without_overwriting_files() {
 }
 
 #[test]
+fn pending_rotation_keeps_the_active_log_when_its_backup_slot_is_occupied() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    let backup = directory.path().join("app.1.log");
+    let stage = directory.path().join("app.log.rotation");
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("ready"), b"prior active log").unwrap();
+    fs::write(&backup, b"unexpected").unwrap();
+
+    let error = RollingWriter::new(&path, 1, 1).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(stage.join("ready")).unwrap(), b"prior active log");
+    assert_eq!(fs::read(&backup).unwrap(), b"unexpected");
+    assert!(!path.exists());
+
+    fs::remove_file(&backup).unwrap();
+    let mut writer = RollingWriter::new(&path, 1, 1).unwrap();
+    writer.write_all(b"new active log").unwrap();
+    assert_eq!(fs::read(backup).unwrap(), b"prior active log");
+    assert_eq!(fs::read(path).unwrap(), b"new active log");
+    assert!(!stage.exists());
+}
+
+#[test]
 fn an_open_writer_keeps_history_when_its_staging_directory_is_occupied() {
     use std::fs;
 
@@ -506,8 +554,9 @@ fn an_open_writer_keeps_history_when_its_staging_directory_is_occupied() {
     let backup = directory.path().join("app.1.log");
     assert!(!backup.exists());
     fs::remove_file(stage.join("unrelated")).unwrap();
-    fs::remove_dir(stage).unwrap();
+    // An empty staging directory also remains when the active rename is blocked.
     writer.write_all(b"recovered").unwrap();
     assert_eq!(fs::read(backup).unwrap(), b"first");
     assert_eq!(fs::read(path).unwrap(), b"recovered");
+    assert!(!stage.exists());
 }

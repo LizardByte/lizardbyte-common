@@ -303,9 +303,10 @@ impl RollingWriter {
             ));
         }
         let path = std::path::absolute(path.into())?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "log path must name a file")
+        })?;
+        fs::create_dir_all(parent)?;
         let mut writer = Self {
             path,
             max_bytes,
